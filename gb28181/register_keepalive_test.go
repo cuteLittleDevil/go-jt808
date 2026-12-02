@@ -1,0 +1,279 @@
+package gb28181
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/emiago/sipgo"
+	"github.com/emiago/sipgo/sip"
+)
+
+type stubClientTx struct {
+	sip.ClientTransaction
+	responses chan *sip.Response
+	done      chan struct{}
+}
+
+func newStubClientTx(res *sip.Response) *stubClientTx {
+	ch := make(chan *sip.Response, 1)
+	if res != nil {
+		ch <- res
+	}
+	return &stubClientTx{
+		responses: ch,
+		done:      make(chan struct{}),
+	}
+}
+
+func (s *stubClientTx) Responses() <-chan *sip.Response {
+	return s.responses
+}
+
+func (s *stubClientTx) Done() <-chan struct{} {
+	return s.done
+}
+
+func (s *stubClientTx) Terminate() {}
+
+type stubSIPClient struct {
+	doFn func(ctx context.Context, req *sip.Request) (*sip.Response, error)
+	txFn func(ctx context.Context, req *sip.Request) (sip.ClientTransaction, error)
+}
+
+func (s *stubSIPClient) Do(ctx context.Context, req *sip.Request, _ ...sipgo.ClientRequestOption) (*sip.Response, error) {
+	return s.doFn(ctx, req)
+}
+
+func (s *stubSIPClient) TransactionRequest(ctx context.Context, req *sip.Request, _ ...sipgo.ClientRequestOption) (sip.ClientTransaction, error) {
+	return s.txFn(ctx, req)
+}
+
+func (s *stubSIPClient) Close() error {
+	return nil
+}
+
+func newTestSIPClient(stub *stubSIPClient) *Client {
+	c := New("1001",
+		WithPlatformInfo(PlatformInfo{
+			Domain:   "3402000000",
+			ID:       "34020000002000000001",
+			Password: "secret",
+			IP:       "127.0.0.1",
+			Port:     5060,
+		}),
+		WithDeviceInfo(DeviceInfo{
+			ID:   "34020000001320000001",
+			IP:   "127.0.0.1",
+			Port: 15060,
+		}),
+	)
+	c.initSIPHeaders()
+	c.client = stub
+	return c
+}
+
+func (c *Client) initSIPHeaders() {
+	platform := c.Options.PlatformInfo
+	device := c.Options.DeviceInfo
+	c.recipient = sip.Uri{
+		User: platform.ID,
+		Host: platform.IP,
+		Port: platform.Port,
+	}
+	c.from = &sip.FromHeader{
+		Address: sip.Uri{
+			User: device.ID,
+			Host: platform.Domain,
+		},
+		Params: sip.HeaderParams{{K: "tag", V: "testtag"}},
+	}
+	c.to = &sip.ToHeader{
+		Address: sip.Uri{
+			User: device.ID,
+			Host: platform.Domain,
+		},
+	}
+	c.callID = sip.CallIDHeader("test-call-id@127.0.0.1")
+	c.contact = &sip.ContactHeader{
+		Address: sip.Uri{
+			User: device.ID,
+			Host: device.IP,
+			Port: device.Port,
+		},
+	}
+}
+
+func TestClient_handleKeepalive(t *testing.T) {
+	netErr := errors.New("udp send failed")
+
+	tests := []struct {
+		name    string
+		res     *sip.Response
+		err     error
+		wantErr string
+	}{
+		{
+			name: "200 OK 成功",
+			res:  sip.NewResponse(sip.StatusOK, "OK"),
+		},
+		{
+			name:    "401 未鉴权返回错误触发重注册",
+			res:     sip.NewResponse(sip.StatusUnauthorized, "Unauthorized"),
+			wantErr: "401",
+		},
+		{
+			name:    "403 拒绝返回错误",
+			res:     sip.NewResponse(sip.StatusForbidden, "Forbidden"),
+			wantErr: "403",
+		},
+		{
+			name:    "空响应返回错误",
+			res:     nil,
+			wantErr: "nil",
+		},
+		{
+			name:    "网络错误透传",
+			err:     netErr,
+			wantErr: "udp send failed",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newTestSIPClient(&stubSIPClient{
+				doFn: func(_ context.Context, _ *sip.Request) (*sip.Response, error) {
+					return tt.res, tt.err
+				},
+			})
+			err := c.handleKeepalive(context.Background())
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("handleKeepalive() unexpected error = %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("handleKeepalive() error = %v, want substring %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func newUnauthorizedResp(withChallenge bool) *sip.Response {
+	res := sip.NewResponse(sip.StatusUnauthorized, "Unauthorized")
+	if withChallenge {
+		res.AppendHeader(sip.NewHeader("WWW-Authenticate", `Digest realm="3402000000", nonce="abc123", algorithm=MD5`))
+	}
+	return res
+}
+
+func TestClient_handleRegister(t *testing.T) {
+	tests := []struct {
+		name        string
+		hasRegister bool
+		responses   []*sip.Response
+		wantOK      bool
+		wantErr     string
+		wantReqs    int
+		wantExpires string
+	}{
+		{
+			name:        "注册直接 200 OK",
+			hasRegister: true,
+			responses:   []*sip.Response{sip.NewResponse(sip.StatusOK, "OK")},
+			wantOK:      true,
+			wantReqs:    1,
+			wantExpires: "3600",
+		},
+		{
+			name:        "注册 401 鉴权后 200 OK",
+			hasRegister: true,
+			responses: []*sip.Response{
+				newUnauthorizedResp(true),
+				sip.NewResponse(sip.StatusOK, "OK"),
+			},
+			wantOK:      true,
+			wantReqs:    2,
+			wantExpires: "3600",
+		},
+		{
+			name:        "注销 401 鉴权后 200 OK",
+			hasRegister: false,
+			responses: []*sip.Response{
+				newUnauthorizedResp(true),
+				sip.NewResponse(sip.StatusOK, "OK"),
+			},
+			wantOK:      true,
+			wantReqs:    2,
+			wantExpires: "0",
+		},
+		{
+			name:        "注册 401 鉴权后 403 返回错误",
+			hasRegister: true,
+			responses: []*sip.Response{
+				newUnauthorizedResp(true),
+				sip.NewResponse(sip.StatusForbidden, "Forbidden"),
+			},
+			wantOK:      false,
+			wantErr:     "403",
+			wantReqs:    2,
+			wantExpires: "3600",
+		},
+		{
+			name:        "注册直接 403 返回错误",
+			hasRegister: true,
+			responses:   []*sip.Response{sip.NewResponse(sip.StatusForbidden, "Forbidden")},
+			wantOK:      false,
+			wantErr:     "403",
+			wantReqs:    1,
+			wantExpires: "3600",
+		},
+		{
+			name:        "401 缺少 WWW-Authenticate 返回错误",
+			hasRegister: false,
+			responses:   []*sip.Response{newUnauthorizedResp(false)},
+			wantOK:      false,
+			wantErr:     "auth not exist",
+			wantReqs:    1,
+			wantExpires: "0",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var reqs []*sip.Request
+			c := newTestSIPClient(&stubSIPClient{
+				txFn: func(_ context.Context, req *sip.Request) (sip.ClientTransaction, error) {
+					idx := len(reqs)
+					reqs = append(reqs, req)
+					return newStubClientTx(tt.responses[idx]), nil
+				},
+			})
+
+			ok, err := c.handleRegister(context.Background(), tt.hasRegister)
+			if ok != tt.wantOK {
+				t.Fatalf("handleRegister() ok = %v, want %v (err=%v)", ok, tt.wantOK, err)
+			}
+			if tt.wantErr == "" && err != nil {
+				t.Fatalf("handleRegister() unexpected error = %v", err)
+			}
+			if tt.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantErr)) {
+				t.Fatalf("handleRegister() error = %v, want substring %q", err, tt.wantErr)
+			}
+			if len(reqs) != tt.wantReqs {
+				t.Fatalf("sent %d requests, want %d", len(reqs), tt.wantReqs)
+			}
+			for i, req := range reqs {
+				exp := req.GetHeader("Expires")
+				if exp == nil || exp.Value() != tt.wantExpires {
+					t.Fatalf("req[%d] Expires = %v, want %q", i, exp, tt.wantExpires)
+				}
+				if i == 1 && req.GetHeader("Authorization") == nil {
+					t.Fatalf("req[1] missing Authorization header")
+				}
+			}
+		})
+	}
+}

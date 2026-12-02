@@ -15,9 +15,17 @@ import (
 
 var initSIPOnce sync.Once
 
+type sipClient interface {
+	Do(ctx context.Context, req *sip.Request, options ...sipgo.ClientRequestOption) (*sip.Response, error)
+	TransactionRequest(
+		ctx context.Context, req *sip.Request, options ...sipgo.ClientRequestOption,
+	) (sip.ClientTransaction, error)
+	Close() error
+}
+
 type Client struct {
 	Options
-	client     *sipgo.Client
+	client     sipClient
 	server     *sipgo.Server
 	stopOnce   sync.Once
 	stopChan   chan struct{}

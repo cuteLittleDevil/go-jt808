@@ -31,29 +31,29 @@ func (c *Client) handleRegister(parentCtx context.Context, hasRegister bool) (bo
 	if err != nil {
 		return false, err
 	}
-	success := false
 	if res.StatusCode == sip.StatusOK {
-		success = true
+		return true, nil
 	}
-	if hasRegister && res.StatusCode == sip.StatusUnauthorized {
+	if res.StatusCode == sip.StatusUnauthorized {
 		newReq, err := c.buildAuthRegisterRequest(req, res)
 		if err != nil {
 			return false, err
 		}
-		tx, err := c.client.TransactionRequest(ctx, newReq)
+		authTx, err := c.client.TransactionRequest(ctx, newReq)
 		if err != nil {
 			return false, err
 		}
-		defer tx.Terminate()
-		newRes, err := c.getResponse(ctx, tx)
+		defer authTx.Terminate()
+		newRes, err := c.getResponse(ctx, authTx)
 		if err != nil {
 			return false, err
 		}
 		if newRes.StatusCode == sip.StatusOK {
-			success = true
+			return true, nil
 		}
+		return false, fmt.Errorf("register auth failed status=%d %s", newRes.StatusCode, newRes.Reason)
 	}
-	return success, nil
+	return false, fmt.Errorf("register failed status=%d %s", res.StatusCode, res.Reason)
 }
 
 func (c *Client) buildAuthRegisterRequest(req *sip.Request, res *sip.Response) (*sip.Request, error) {

@@ -57,6 +57,4 @@ func Example() {
 	go client.Run()
 	time.Sleep(30 * time.Second)
 	client.Stop()
-
-	// Output:
 }
