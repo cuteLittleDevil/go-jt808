@@ -1,4 +1,4 @@
-FROM golang:1.23-alpine AS builder
+FROM golang:1.25.13-alpine AS builder
 WORKDIR /app/jt808_to_gb28181
 COPY . .
 RUN go work init ./gb28181 ./example/jt808_to_gb28181 \

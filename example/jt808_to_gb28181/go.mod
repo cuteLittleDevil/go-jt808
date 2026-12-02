@@ -1,6 +1,6 @@
 module jt808_to_gb2818108
 
-go 1.25.0
+go 1.25.13
 
 require (
 	github.com/cuteLittleDevil/go-jt808/adapter v0.4.0
