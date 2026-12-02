@@ -214,3 +214,107 @@ func (m *manageStubConverter) ConvertToGB28181(data []byte) ([][]byte, error) {
 func (m *manageStubConverter) OnBye(_ string) {
 	m.byeCount.Add(1)
 }
+
+type blockingConverter struct {
+	inner       *JT1078ToGB28181
+	entered     chan struct{}
+	release     chan struct{}
+	byeAfterCvt atomic.Bool
+	inConvert   atomic.Bool
+	cvtAfterBye atomic.Bool
+	byeCalled   atomic.Bool
+}
+
+func (b *blockingConverter) OnAck(info *command.InviteInfo) {
+	b.inner.OnAck(info)
+}
+
+func (b *blockingConverter) ConvertToGB28181(data []byte) ([][]byte, error) {
+	if b.byeCalled.Load() {
+		b.cvtAfterBye.Store(true)
+	}
+	b.inConvert.Store(true)
+	defer b.inConvert.Store(false)
+	select {
+	case <-b.entered:
+	default:
+		close(b.entered)
+	}
+	<-b.release
+	return b.inner.ConvertToGB28181(data)
+}
+
+func (b *blockingConverter) OnBye(msg string) {
+	if !b.inConvert.Load() {
+		b.byeAfterCvt.Store(true)
+	}
+	b.byeCalled.Store(true)
+	b.inner.OnBye(msg)
+}
+
+func TestAdapterServer_stopConcurrentWithConvertNoRace(t *testing.T) {
+	inner := NewJT1078T0GB28181()
+	inner.OnAck(&command.InviteInfo{
+		IP:   "127.0.0.1",
+		Port: 20000,
+		SSRC: "12345",
+	})
+	conv := &blockingConverter{
+		inner:   inner,
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	srv := newAdapterServer(&command.InviteInfo{
+		IP:   "127.0.0.1",
+		Port: 20000,
+	}, conv)
+
+	srcServer, srcClient := net.Pipe()
+	defer func() {
+		_ = srcClient.Close()
+	}()
+
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		srv.readPacket(srcServer)
+	}()
+
+	// 发送首包分片，使 JT1078ToGB28181.packHandle.record 产生 map 写入
+	frame := buildJT1078Frame(0x62, 0x00, 0x01, 1000, []byte("part1"))
+	if _, err := srcClient.Write(frame); err != nil {
+		t.Fatalf("src write error = %v", err)
+	}
+
+	select {
+	case <-conv.entered:
+	case <-time.After(time.Second):
+		t.Fatal("ConvertToGB28181 was not called")
+	}
+
+	// 在 ConvertToGB28181 执行期间并发触发 stop("收到bye")
+	stopDone := make(chan struct{})
+	go func() {
+		defer close(stopDone)
+		srv.stop("收到bye")
+	}()
+
+	// 给 stop 一点时间进入 OnBye 临界区（修复前此处会立即并发清空 map 触发 race）
+	time.Sleep(20 * time.Millisecond)
+	close(conv.release)
+
+	for name, ch := range map[string]chan struct{}{"stop": stopDone, "readPacket": readDone} {
+		select {
+		case <-ch:
+		case <-time.After(time.Second):
+			t.Fatalf("%s did not exit", name)
+		}
+	}
+
+	if !conv.byeAfterCvt.Load() {
+		t.Fatal("OnBye executed concurrently with ConvertToGB28181")
+	}
+	if conv.cvtAfterBye.Load() {
+		t.Fatal("ConvertToGB28181 executed after OnBye")
+	}
+}

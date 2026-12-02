@@ -20,6 +20,7 @@ type adapterServer struct {
 	listen      atomic.Pointer[net.TCPListener]
 	srcConn     atomic.Pointer[net.Conn]
 	dstConn     atomic.Pointer[net.Conn]
+	byeMsg      string
 	rtpChan     chan [][]byte
 	streamPort  int
 	gb28181IP   string
@@ -104,15 +105,17 @@ func (j *adapterServer) run() {
 
 func (j *adapterServer) stop(msg string) {
 	j.stopOnce.Do(func() {
+		j.byeMsg = msg
 		close(j.stopChan)
 		if ln := j.listen.Swap(nil); ln != nil {
 			_ = ln.Close()
 		}
-		if conn := j.srcConn.Swap(nil); conn != nil {
-			_ = (*conn).Close()
-		}
 		if conn := j.dstConn.Swap(nil); conn != nil {
 			_ = (*conn).Close()
+		}
+		if conn := j.srcConn.Swap(nil); conn != nil {
+			_ = (*conn).Close()
+			return
 		}
 		if j.toGB28181er != nil {
 			j.toGB28181er.OnBye(msg)
@@ -126,9 +129,12 @@ func (j *adapterServer) readPacket(conn net.Conn) {
 	data := make([]byte, 10*10*1024)
 	defer func() {
 		clear(data)
-		j.srcConn.Swap(nil)
+		owned := j.srcConn.Swap(nil) != nil
 		_ = conn.Close()
 		j.stop("")
+		if !owned && j.toGB28181er != nil {
+			j.toGB28181er.OnBye(j.byeMsg)
+		}
 		close(j.rtpChan)
 	}()
 	for {
