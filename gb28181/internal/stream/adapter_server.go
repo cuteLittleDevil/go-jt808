@@ -157,6 +157,7 @@ func (j *adapterServer) readPacket(conn net.Conn) {
 				if rtps, err := j.toGB28181er.ConvertToGB28181(effectData); err != nil {
 					slog.Error("convert to gb28181 packet fail",
 						slog.String("address", conn.RemoteAddr().String()),
+						slog.Int("len", len(effectData)),
 						slog.String("data", fmt.Sprintf("%x", effectData)),
 						slog.Any("err", err))
 					return

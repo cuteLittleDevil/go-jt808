@@ -318,3 +318,35 @@ func TestAdapterServer_stopConcurrentWithConvertNoRace(t *testing.T) {
 		t.Fatal("ConvertToGB28181 executed after OnBye")
 	}
 }
+
+func TestManage_PendingInviteTTLAndDuplicateAck(t *testing.T) {
+	var ackCount, byeCount atomic.Int32
+	m := NewManage(func(info *command.InviteInfo) *command.InviteInfo {
+		info.Adapter.Enable = false
+		return info
+	}, func() command.ToGB28181er {
+		return &manageStubConverter{ackCount: &ackCount, byeCount: &byeCount}
+	})
+	m.inviteTTL = 20 * time.Millisecond
+	go m.Run()
+	defer m.Stop()
+
+	// 1. 同一 CallId 重复 ACK 不重复触发 OnAck
+	m.SubmitInvite(&command.InviteInfo{CallId: "dup-ack"})
+	time.Sleep(5 * time.Millisecond)
+	m.SubmitAck("dup-ack")
+	m.SubmitAck("dup-ack")
+	time.Sleep(15 * time.Millisecond)
+	if got := ackCount.Load(); got != 1 {
+		t.Fatalf("duplicate ack triggered OnAck %d times, want 1", got)
+	}
+
+	// 2. 未收到 ACK 的 Invite 超时后被清理，滞后 ACK 不再触发 OnAck
+	m.SubmitInvite(&command.InviteInfo{CallId: "expired"})
+	time.Sleep(70 * time.Millisecond)
+	m.SubmitAck("expired")
+	time.Sleep(15 * time.Millisecond)
+	if got := ackCount.Load(); got != 1 {
+		t.Fatalf("expired invite still triggered OnAck: total=%d, want 1", got)
+	}
+}

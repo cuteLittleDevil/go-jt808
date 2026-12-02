@@ -61,6 +61,12 @@ func TestClient_defaultInviteChannelBoundary(t *testing.T) {
 			}
 		})
 	}
+	if info := c.defaultInvite(&command.InviteInfo{
+		TargetChannelId: "34020000001320000331",
+		Port:            50,
+	}); info.JT1078Info.Port != 0 || info.Adapter.Port != 0 {
+		t.Fatalf("Port <= 100 should clamp to 0, got (%d, %d)", info.JT1078Info.Port, info.Adapter.Port)
+	}
 }
 
 func TestClient_decodeSDP(t *testing.T) {

@@ -147,6 +147,10 @@ func (c *Client) defaultInvite(inviteInfo *command.InviteInfo) *command.InviteIn
 				channel = int(last - '0')
 			}
 		}
+		jt1078Port := inviteInfo.Port - 100
+		if jt1078Port < 0 {
+			jt1078Port = 0
+		}
 		inviteInfo.JT1078Info = struct {
 			Sim            string                                  `json:"sim"`
 			Channel        int                                     `json:"channelId"`
@@ -156,7 +160,7 @@ func (c *Client) defaultInvite(inviteInfo *command.InviteInfo) *command.InviteIn
 		}{
 			Sim:         c.Options.Sim,
 			Channel:     channel,
-			Port:        inviteInfo.Port - 100, // 端口默认是连接的流媒体端口-100
+			Port:        jt1078Port, // 端口默认是连接的流媒体端口-100，<=100 时兜底 0 避免非法负端口
 			StreamTypes: []jt1078.PTType{jt1078.PTH264},
 		}
 		inviteInfo.Adapter.Port = inviteInfo.JT1078Info.Port
