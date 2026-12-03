@@ -42,6 +42,8 @@ type (
 		OnTerminalTimeoutEvent func(TerminalTimeout)
 		// MaxFrameBufferSize 粘包缓冲区(7e...未结束的数据)最大字节数,达到后断开连接 默认1023*3.
 		MaxFrameBufferSize int
+		// NoCloneCommands 上行入队前不深拷贝 Body/TerminalData（直接置 nil）的指令集合，默认为空（全部安全拷贝）.
+		NoCloneCommands map[consts.JT808CommandType]struct{}
 	}
 
 	TerminalTimeout struct {
@@ -179,5 +181,26 @@ func WithTerminalTimeout(idleTimeout time.Duration, onTimeoutEvent func(Terminal
 func WithMaxFrameBufferSize(size int) Option {
 	return Option{F: func(o *Options) {
 		o.MaxFrameBufferSize = size
+	}}
+}
+
+// WithNoCloneCommands 配置上行入队前不深拷贝 Body 与 TerminalData 的指令（默认为空，所有指令均安全拷贝）.
+// 多次调用以后一次配置为准（覆盖式），传空参表示清空并恢复默认全拷贝。
+//
+// 命中该集合的指令在 OnReadExecutionEvent 执行完毕后会将 msg.Body 与 msg.ExtensionFields.TerminalData 置为 nil，
+// 避免与读缓冲复用产生并发竞态；仅建议用于无需在 ReplyBody、主动应答匹配或 OnWriteExecutionEvent 中
+// 读取原始字节的高频上报指令（如 0x0002、0x0200、0x0704）。
+// 若写事件仍需读取解析后的业务字段，可在 OnReadExecutionEvent 中写入 msg.ExtensionFields.CustomData 传递.
+func WithNoCloneCommands(commands ...consts.JT808CommandType) Option {
+	return Option{F: func(o *Options) {
+		if len(commands) == 0 {
+			o.NoCloneCommands = nil
+			return
+		}
+		m := make(map[consts.JT808CommandType]struct{}, len(commands))
+		for _, cmd := range commands {
+			m[cmd] = struct{}{}
+		}
+		o.NoCloneCommands = m
 	}}
 }

@@ -73,6 +73,8 @@ type (
 		filter bool
 		// maxFrameBufferSize 粘包缓冲区最大字节数 达到后断开连接 <=0不限制.
 		maxFrameBufferSize int
+		// noCloneCommands 上行入队前不深拷贝（置 nil）的指令集合，只读共享.
+		noCloneCommands map[consts.JT808CommandType]struct{}
 		// writeTimeout 单次写超时 <=0时使用默认defaultWriteTimeout.
 		writeTimeout time.Duration
 		// timeout 超时相关配置(空闲超时、首次包时间、最后包时间等).
@@ -229,22 +231,17 @@ func (c *connection) handleMessages(msgs []*Message) {
 			c.terminalEvent.OnNotSupportedEvent(msg)
 			continue
 		}
-		if !msg.ExtensionFields.SubcontractComplete && !isHighFreqCommand(msg.Command) {
-			msg.Body = bytes.Clone(msg.Body)
-			msg.ExtensionFields.TerminalData = bytes.Clone(msg.ExtensionFields.TerminalData)
+		if !msg.ExtensionFields.SubcontractComplete {
+			if _, ok := c.noCloneCommands[msg.Command]; ok {
+				msg.Body = nil
+				msg.ExtensionFields.TerminalData = nil
+			} else {
+				msg.Body = bytes.Clone(msg.Body)
+				msg.ExtensionFields.TerminalData = bytes.Clone(msg.ExtensionFields.TerminalData)
+			}
 		}
 		c.terminalUplinkMsgChan <- msg
 	}
-}
-
-func isHighFreqCommand(cmd consts.JT808CommandType) bool {
-	switch cmd {
-	case consts.T0002HeartBeat,
-		consts.T0200LocationReport,
-		consts.T0704LocationBatchUpload:
-		return true
-	}
-	return false
 }
 
 // write 是连接的核心处理协程，负责统一处理以下事件：

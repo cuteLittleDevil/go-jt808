@@ -46,9 +46,9 @@ type (
 		//   3. 平台主动下发指令后发生超时 默认3秒.
 		//
 		// 注意：
-		//   高频指令(0x0002心跳 0x0200位置 0x0704批量位置)为了性能不拷贝,
-		//   msg.JTMessage.Body 和 msg.ExtensionFields.TerminalData 复用读缓冲,
-		//   此时可能已被后续报文覆盖，如需读取或保存这两个字段必须在读事件中自行深拷贝.
+		//   默认情况下 msg.JTMessage.Body 和 msg.ExtensionFields.TerminalData 已做深拷贝，可安全读取；
+		//   若通过 WithNoCloneCommands 配置了不拷贝的高频指令，这两个字段在此回调中为 nil，
+		//   如需在写事件中使用业务数据，可在 OnReadExecutionEvent 中写入 msg.ExtensionFields.CustomData 传递.
 		OnWriteExecutionEvent(msg Message)
 	}
 )

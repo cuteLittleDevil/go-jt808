@@ -71,6 +71,7 @@ func (g *GoJT808) serve(in net.Listener) {
 			terminalEvent:          g.opts.CustomTerminalEventerFunc(),
 			filter:                 g.opts.FilterSubcontract,
 			maxFrameBufferSize:     g.opts.MaxFrameBufferSize,
+			noCloneCommands:        g.opts.NoCloneCommands,
 			onTerminalTimeoutEvent: g.opts.OnTerminalTimeoutEvent,
 			timeout: TerminalTimeout{
 				ConnectionStartTime: time.Now(),

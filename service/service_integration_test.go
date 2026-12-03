@@ -131,6 +131,7 @@ func startRawPipeConn(t *testing.T, custom func(*connectionParams), opts ...Opti
 		terminalEvent:          events,
 		filter:                 g.opts.FilterSubcontract,
 		maxFrameBufferSize:     g.opts.MaxFrameBufferSize,
+		noCloneCommands:        g.opts.NoCloneCommands,
 		onTerminalTimeoutEvent: g.opts.OnTerminalTimeoutEvent,
 		timeout: TerminalTimeout{
 			ConnectionStartTime: time.Now(),
@@ -819,4 +820,104 @@ func TestSendPacketsStopsOnFirstWriteError(t *testing.T) {
 	if !bytes.Equal(data, packets[0]) {
 		t.Fatalf("data = %x, want %x", data, packets[0])
 	}
+}
+
+type noCloneTestHandler struct {
+	model.T0x0200
+	onRead  func(*Message)
+	onWrite func(Message)
+}
+
+func (h *noCloneTestHandler) OnReadExecutionEvent(msg *Message) {
+	if h.onRead != nil {
+		h.onRead(msg)
+	}
+}
+
+func (h *noCloneTestHandler) OnWriteExecutionEvent(msg Message) {
+	if h.onWrite != nil {
+		h.onWrite(msg)
+	}
+}
+
+func TestWithNoCloneCommands(t *testing.T) {
+	body := bytes.Repeat([]byte{0x22}, 28)
+	raw := encodeTerminalPacket(t, consts.T0200LocationReport, body, 10)
+
+	t.Run("default clones body and terminal data", func(t *testing.T) {
+		writeCh := make(chan Message, 1)
+		_, _, clientConn, _ := newPipeTestConnection(t, WithCustomHandleFunc(func() map[consts.JT808CommandType]Handler {
+			return map[consts.JT808CommandType]Handler{
+				consts.T0200LocationReport: &noCloneTestHandler{
+					onWrite: func(msg Message) { writeCh <- msg },
+				},
+			}
+		}))
+		if _, err := clientConn.Write(raw); err != nil {
+			t.Fatalf("write 0x0200 err = %v", err)
+		}
+		_ = readPacket(t, clientConn, time.Second)
+		got := waitChan(t, writeCh, time.Second)
+		if !bytes.Equal(got.Body, body) {
+			t.Fatalf("default write Body = %x, want %x", got.Body, body)
+		}
+		if !bytes.Equal(got.ExtensionFields.TerminalData, raw) {
+			t.Fatalf("default write TerminalData = %x, want %x", got.ExtensionFields.TerminalData, raw)
+		}
+	})
+
+	t.Run("configured command clears body and terminal data after read event", func(t *testing.T) {
+		readBodyCh := make(chan []byte, 1)
+		writeCh := make(chan Message, 1)
+		_, _, clientConn, _ := newPipeTestConnection(t,
+			WithNoCloneCommands(consts.T0200LocationReport),
+			WithCustomHandleFunc(func() map[consts.JT808CommandType]Handler {
+				return map[consts.JT808CommandType]Handler{
+					consts.T0200LocationReport: &noCloneTestHandler{
+						onRead: func(msg *Message) {
+							readBodyCh <- bytes.Clone(msg.Body)
+							msg.ExtensionFields.CustomData = "parsed-ok"
+						},
+						onWrite: func(msg Message) { writeCh <- msg },
+					},
+				}
+			}),
+		)
+		if _, err := clientConn.Write(raw); err != nil {
+			t.Fatalf("write 0x0200 err = %v", err)
+		}
+		_ = readPacket(t, clientConn, time.Second)
+
+		if gotRead := waitChan(t, readBodyCh, time.Second); !bytes.Equal(gotRead, body) {
+			t.Fatalf("read Body = %x, want %x", gotRead, body)
+		}
+		got := waitChan(t, writeCh, time.Second)
+		if got.Body != nil || got.ExtensionFields.TerminalData != nil {
+			t.Fatalf("expected nil Body/TerminalData, got body=%x raw=%x", got.Body, got.ExtensionFields.TerminalData)
+		}
+		if got.ExtensionFields.CustomData != "parsed-ok" {
+			t.Fatalf("CustomData = %v, want parsed-ok", got.ExtensionFields.CustomData)
+		}
+	})
+
+	t.Run("later WithNoCloneCommands overwrites previous and empty resets", func(t *testing.T) {
+		opts := newOptions([]Option{
+			WithNoCloneCommands(consts.T0200LocationReport),
+			WithNoCloneCommands(consts.T0002HeartBeat),
+		})
+		if _, ok := opts.NoCloneCommands[consts.T0200LocationReport]; ok {
+			t.Fatal("expected previous command 0x0200 to be overwritten")
+		}
+		if _, ok := opts.NoCloneCommands[consts.T0002HeartBeat]; !ok {
+			t.Fatal("expected latest command 0x0002 to exist")
+		}
+
+		resetOpts := newOptions([]Option{
+			WithNoCloneCommands(consts.T0200LocationReport),
+			WithNoCloneCommands(),
+		})
+		if len(resetOpts.NoCloneCommands) != 0 {
+			t.Fatalf("NoCloneCommands = %v, want empty", resetOpts.NoCloneCommands)
+		}
+	})
 }

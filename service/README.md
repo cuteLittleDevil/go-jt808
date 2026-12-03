@@ -80,7 +80,7 @@ sequenceDiagram
     else 指令已注册
         R->>H: Handler.OnReadExecutionEvent(msg)
         R->>H: TerminalEventer.OnReadExecutionEvent(msg)
-        R->>W: 非高频单包克隆 Body/TerminalData 后入队 terminalUplinkMsgChan
+        R->>W: 默认克隆 Body/TerminalData（命中 WithNoCloneCommands 则置 nil）后入队 terminalUplinkMsgChan
         alt 命中在途主动指令应答 (onActiveRespondEvent)
             W->>W: 走【主动下发完成】路径，跳过默认应答
         else 普通上行且 HasReply() == true
@@ -94,7 +94,7 @@ sequenceDiagram
 
 **阶段细节与约定：**
 - **按需解析约定**：框架解码仅解析消息头（`Header`）并校验异或码，**不会自动调用 `Handler.Parse`**。业务若需读取报文体字段，应在 `OnReadExecutionEvent` 中显式调用 `_ = h.Parse(msg.JTMessage)`。
-- **零拷贝复用约定**：高频指令（`0x0002` 心跳、`0x0200` 位置、`0x0704` 批量位置）为了降低 GC 压力不拷贝读缓冲；在 `OnReadExecutionEvent` 外异步持有或在 `OnWriteExecutionEvent` 中访问 `Body` / `TerminalData` 前，须在读事件中自行深拷贝。
+- **零拷贝复用约定**：默认所有非分包重组上行指令在入队前深拷贝 `Body` / `TerminalData`，在 `OnWriteExecutionEvent` 中可直接安全读取；高并发场景可通过 `WithNoCloneCommands` 指定不拷贝的高频指令（如 `0x0002`、`0x0200`、`0x0704`），命中后会在 `OnReadExecutionEvent` 之后将这两个字段置为 `nil` 以消除竞态，如需在写事件中使用业务字段可通过 `msg.ExtensionFields.CustomData` 传递。
 
 ---
 
@@ -198,6 +198,7 @@ sequenceDiagram
 | `WithKeyFunc(fn)` | `Header.TerminalPhoneNo` | 自定义终端唯一会话标识（返回 `ok=false` 时暂不注册会话但保持连接继续处理报文，待后续报文返回 `ok=true` 再上线；若 `key` 已在线则断开重复连接） |
 | `WithHasSubcontract(filter)` | `true` | 是否过滤未重组完成的中间分包读写事件与默认回复 |
 | `WithMaxFrameBufferSize(size)` | `1023 * 3` (`3069`) | 粘包缓冲区最大未闭合字节数，达到即断开连接（`<= 0` 不限制） |
+| `WithNoCloneCommands(cmds...)` | 空（全部拷贝） | 配置上行入队前不拷贝 `Body`/`TerminalData`（置 `nil`）的高频指令，后调用覆盖前调用，传空参清空 |
 | `WithTerminalTimeout(idle, fn)` | `0`（关闭） | 读空闲超时时长及超时回调 `func(TerminalTimeout)` |
 | `WithCustomTerminalEventer(fn)` | `defaultTerminalEvent` | 自定义连接级事件（每个新连接调用一次工厂函数创建独立实例） |
 | `WithCustomHandleFunc(fn)` | 空 | 覆盖或扩展单连接指令处理器 `map[JT808CommandType]Handler` |
@@ -249,6 +250,12 @@ func main() {
 	goJt808 := service.New(
 		service.WithHostPorts("0.0.0.0:8080"),
 		service.WithMaxFrameBufferSize(1023*3),
+		// 可选：高并发场景可对高频上报指令关闭入队拷贝（写事件中 Body/TerminalData 将为 nil）
+		service.WithNoCloneCommands(
+			consts.T0002HeartBeat,
+			consts.T0200LocationReport,
+			consts.T0704LocationBatchUpload,
+		),
 		service.WithTerminalTimeout(60*time.Second, func(t service.TerminalTimeout) {
 			slog.Info("idle timeout", slog.String("key", t.Key), slog.String("addr", t.Address))
 		}),
