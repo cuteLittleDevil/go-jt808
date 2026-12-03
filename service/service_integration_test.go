@@ -720,3 +720,103 @@ func TestConnectionKeyConcurrentReadWriteNoRace(t *testing.T) {
 	_ = waitChan(t, events.left, time.Second)
 	<-conn.finallyCompleteChan
 }
+
+func TestActiveSendReplyMsgHasKey(t *testing.T) {
+	const key = "12345678901"
+	readKeyCh := make(chan string, 4)
+	writeKeyCh := make(chan string, 4)
+
+	g, conn, client, events := startRawPipeConn(
+		t,
+		nil,
+		WithCustomHandleFunc(func() map[consts.JT808CommandType]Handler {
+			return map[consts.JT808CommandType]Handler{
+				consts.P8201QueryLocation: &keyCaptureHandler{
+					BaseHandle: model.BaseHandle{},
+					protocol:   consts.P8201QueryLocation,
+					onReadKey:  func(k string) { readKeyCh <- k },
+					onWriteKey: func(k string) { writeKeyCh <- k },
+				},
+			}
+		}),
+	)
+
+	_, _ = client.Write(heartbeatPacket)
+	_ = readPacket(t, client, time.Second)
+	_ = waitChan(t, events.joined, time.Second)
+
+	go func() { _ = readPacket(t, client, time.Second) }()
+	reply := g.SendActiveMessage(NewActiveMessage(key, consts.P8201QueryLocation, nil, 40*time.Millisecond))
+	if !errors.Is(reply.ExtensionFields.Err, ErrWriteDataOverTime) {
+		t.Fatalf("expected timeout err, got %v", reply.ExtensionFields.Err)
+	}
+	if reply.Key != key {
+		t.Fatalf("reply.Key = %q, want %q", reply.Key, key)
+	}
+	if got := waitChan(t, readKeyCh, time.Second); got != key {
+		t.Fatalf("OnReadExecutionEvent key = %q, want %q", got, key)
+	}
+	if got := waitChan(t, writeKeyCh, time.Second); got != key {
+		t.Fatalf("OnWriteExecutionEvent key = %q, want %q", got, key)
+	}
+
+	_ = client.Close()
+	_ = waitChan(t, events.left, time.Second)
+	<-conn.finallyCompleteChan
+}
+
+type keyCaptureHandler struct {
+	model.BaseHandle
+	protocol   consts.JT808CommandType
+	onReadKey  func(string)
+	onWriteKey func(string)
+}
+
+func (k *keyCaptureHandler) Protocol() consts.JT808CommandType { return k.protocol }
+func (k *keyCaptureHandler) OnReadExecutionEvent(msg *Message) {
+	if k.onReadKey != nil {
+		k.onReadKey(msg.Key)
+	}
+}
+func (k *keyCaptureHandler) OnWriteExecutionEvent(msg Message) {
+	if k.onWriteKey != nil {
+		k.onWriteKey(msg.Key)
+	}
+}
+
+type failFirstWriteConn struct {
+	net.Conn
+	writes int
+}
+
+func (f *failFirstWriteConn) Write(_ []byte) (int, error) {
+	f.writes++
+	if f.writes == 1 {
+		return 0, os.ErrDeadlineExceeded
+	}
+	return 0, net.ErrClosed
+}
+
+func (f *failFirstWriteConn) SetWriteDeadline(_ time.Time) error { return nil }
+func (f *failFirstWriteConn) Close() error                       { return nil }
+
+func TestSendPacketsStopsOnFirstWriteError(t *testing.T) {
+	fc := &failFirstWriteConn{}
+	c := newConnection(connectionParams{conn: fc})
+	c.setKey("12345678901")
+
+	packets := [][]byte{{0x7e, 0x01, 0x7e}, {0x7e, 0x02, 0x7e}}
+	data, err := c.sendPackets(packets, false)
+	if fc.writes != 1 {
+		t.Fatalf("writes = %d, want 1", fc.writes)
+	}
+	if !errors.Is(err, ErrWriteDataFail) || !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("err = %v, want ErrWriteDataFail + os.ErrDeadlineExceeded", err)
+	}
+	if errors.Is(err, net.ErrClosed) {
+		t.Fatalf("unexpected overwritten error: %v", err)
+	}
+	if !bytes.Equal(data, packets[0]) {
+		t.Fatalf("data = %x, want %x", data, packets[0])
+	}
+}

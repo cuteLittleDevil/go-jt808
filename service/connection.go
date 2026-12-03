@@ -365,6 +365,7 @@ func (c *connection) onActiveSendEvent(activeMsg *ActiveMessage, record map[uint
 	jtMsg, data, err := c.activeWritePackets(activeMsg)
 	platformSeq := jtMsg.Header.SerialNumber
 	replyMsg := newActiveSendMessage(jtMsg, activeMsg.Command, func(message *Message) {
+		message.Key = activeMsg.Key
 		message.ExtensionFields.PlatformData = data
 		message.ExtensionFields.Err = err
 	})
@@ -526,6 +527,7 @@ func (c *connection) sendPackets(packets [][]byte, logErr bool) ([]byte, error) 
 	platformData := make([]byte, 0, totalLen)
 	var writeErr error
 	for _, data := range packets {
+		platformData = append(platformData, data...)
 		if err := c.writeData(data); err != nil {
 			if logErr {
 				slog.Warn("write fail",
@@ -534,8 +536,8 @@ func (c *connection) sendPackets(packets [][]byte, logErr bool) ([]byte, error) 
 					slog.Any("err", err))
 			}
 			writeErr = errors.Join(ErrWriteDataFail, err)
+			break
 		}
-		platformData = append(platformData, data...)
 	}
 	return platformData, writeErr
 }
