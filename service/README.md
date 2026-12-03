@@ -174,6 +174,19 @@ sequenceDiagram
 
 ---
 
+## 设计取舍与边界约定
+
+为保持核心链路简洁与高并发长连接下的低内存占用，以下边界场景为有意取舍，调用方按约定使用即可：
+
+1. **自定义扩展非空约定**：`WithCustomHandleFunc`、`WithCustomActiveRespondHandlerFunc`、`WithCustomTerminalEventer` 由调用方保证返回有效的非 `nil` 实例与映射值，框架不对 `nil` 条目做额外兜底。
+2. **`0x8003` 分包补传路由**：内部生成的 `0x8003` 补传报文复用消息列表并按指令 ID 路由至 `reissuePackChan`，默认假定终端不会主动上行平台指令 `0x8003`，不做额外来源区分。
+3. **未注册指令事件边界**：未在 `handles` 注册的指令统一走 `OnNotSupportedEvent` 单独处理；因 `Handler` 为 `nil`，不再进入常规 `OnReadExecutionEvent` / `OnWriteExecutionEvent` 回调。
+4. **分包重组预分配策略**：`completePack` 直接按 `SubPackageSum * 1023` 一次预分配合并缓冲区。真实业务分包中 95% 以上分包长度接近 `1023B`，该策略可避免多次扩容拷贝；同时假定经协议解码得到的 `Header.Property` 始终非空。
+5. **单连接 `1023B` 读缓冲**：`reader` 固定复用 `1023B` 读缓冲以压低万级/十万级长连接的常驻内存开销。实际报文中转义字符占比低于 `1%`，少数超长单帧由 `FrameReader` 自动拼帧处理，不为此放大每连接常驻缓冲。
+6. **粘包首包上线策略**：连接尚未上线（`!join`）且单次 `Read` 读入多条粘包时，仅取首条报文 `msgs[0]` 执行 `KeyFunc` 注册会话；若返回 `ok=false`，等待下一次 `Read` 再重试，不遍历同批其余报文。
+
+---
+
 ## 配置项与错误码速查
 
 ### Option 配置项

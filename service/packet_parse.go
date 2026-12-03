@@ -45,6 +45,9 @@ func (p *packageParse) clear() {
 // parse 返回一个或者多个完成的包.
 func (p *packageParse) parse(data []byte) ([]*Message, error) {
 	msgs, err := p.unpack(data)
+	if err != nil {
+		return msgs, err
+	}
 	for _, msg := range msgs {
 		if completeMsg, ok := p.completePack(msg); ok {
 			msgs = append(msgs, completeMsg)
@@ -56,7 +59,7 @@ func (p *packageParse) parse(data []byte) ([]*Message, error) {
 			msgs = append(msgs, v...)
 		}
 	}
-	return msgs, err
+	return msgs, nil
 }
 
 func (p *packageParse) unpack(data []byte) (msgs []*Message, err error) {

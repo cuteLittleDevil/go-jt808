@@ -210,4 +210,16 @@ func Test_packageParse_subcontractLifecycle(t *testing.T) {
 	if len(p.records) != 0 {
 		t.Fatal("clear did not empty records map")
 	}
+
+	// 7. 粘包中后续帧解码失败时，parse 立即返回错误且不修改分包缓存
+	badPacket := append([]byte(nil), heartbeatPacket...)
+	badPacket[len(badPacket)-2] ^= 0xff // 破坏校验码
+	mixed := append(append([]byte(nil), packets[0]...), badPacket...)
+	partialMsgs, err := p.parse(mixed)
+	if err == nil {
+		t.Fatal("expected unpack error for corrupted second frame")
+	}
+	if len(partialMsgs) != 1 || len(p.records) != 0 {
+		t.Fatalf("expected early return without mutating records, partial=%d records=%d", len(partialMsgs), len(p.records))
+	}
 }

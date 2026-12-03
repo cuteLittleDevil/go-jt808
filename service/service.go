@@ -219,7 +219,7 @@ func matchSerial[T any, PT interface {
 }
 
 func isWaitingCommand(cmd consts.JT808CommandType) bool {
-	// 如果是这些命令的话 等待后续应答 如 8801 -> 8805
+	// 如果是这些命令的话 等待后续应答 如 8801 -> 0805
 	switch cmd {
 	case consts.P8801CameraShootImmediateCommand,
 		consts.P9003QueryTerminalAudioVideoProperties,
