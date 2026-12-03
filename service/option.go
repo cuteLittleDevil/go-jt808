@@ -82,7 +82,9 @@ func newOptions(opts []Option) *Options {
 		},
 	}
 	for _, op := range opts {
-		op.F(options)
+		if op.F != nil {
+			op.F(options)
+		}
 	}
 	return options
 }
@@ -112,7 +114,9 @@ func WithHasSubcontract(filter bool) Option {
 // 用于覆盖或扩展默认的 JT808 指令处理逻辑,每一个连接都是独立的.
 func WithCustomHandleFunc(customFunc func() map[consts.JT808CommandType]Handler) Option {
 	return Option{F: func(o *Options) {
-		o.CustomHandleFunc = customFunc
+		if customFunc != nil {
+			o.CustomHandleFunc = customFunc
+		}
 	}}
 }
 
@@ -120,21 +124,27 @@ func WithCustomHandleFunc(customFunc func() map[consts.JT808CommandType]Handler)
 func WithCustomActiveRespondHandlerFunc(customFunc func() map[consts.JT808CommandType]func(
 	activeMsg *ActiveMessage, terminalMsg *Message) bool) Option {
 	return Option{F: func(o *Options) {
-		o.CustomActiveRespondHandlerFunc = customFunc
+		if customFunc != nil {
+			o.CustomActiveRespondHandlerFunc = customFunc
+		}
 	}}
 }
 
 // WithKeyFunc 自定义Key方式,key必须唯一,默认是手机号.
 func WithKeyFunc(keyFunc func(message *Message) (string, bool)) Option {
 	return Option{F: func(o *Options) {
-		o.KeyFunc = keyFunc
+		if keyFunc != nil {
+			o.KeyFunc = keyFunc
+		}
 	}}
 }
 
 // WithCustomTerminalEventer 自定义终端事件,包括加入,退出,读取数据等事件.
 func WithCustomTerminalEventer(customTerminalEventerFunc func() TerminalEventer) Option {
 	return Option{F: func(o *Options) {
-		o.CustomTerminalEventerFunc = customTerminalEventerFunc
+		if customTerminalEventerFunc != nil {
+			o.CustomTerminalEventerFunc = customTerminalEventerFunc
+		}
 	}}
 }
 

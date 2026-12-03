@@ -54,6 +54,10 @@ func (s *sessionManager) join(message *Message, activeChan chan<- *ActiveMessage
 			return
 		}
 		h := *message.Header
+		if message.Header.Property != nil {
+			prop := *message.Header.Property
+			h.Property = &prop
+		}
 		record[key] = &session{
 			header:        &h,
 			joinTime:      time.Now(),
@@ -76,6 +80,9 @@ func (s *sessionManager) leave(key string) {
 
 // write 将主动消息分配到目标终端会话并返回应答结果.
 func (s *sessionManager) write(activeMsg *ActiveMessage) *Message {
+	if activeMsg == nil {
+		return newErrMessage(errors.New("active message is nil"))
+	}
 	replyChan := make(chan *Message)
 	defer close(replyChan)
 	s.operationFuncChan <- func(record map[string]*session) {

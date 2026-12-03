@@ -118,3 +118,66 @@ func TestSessionManager_lifecycleAndIsolation(t *testing.T) {
 		t.Fatalf("after leave write err = %v, want %v", reply.ExtensionFields.Err, ErrNotExistKey)
 	}
 }
+
+func TestSessionManager_nilActiveAndHeaderPropertyIsolation(t *testing.T) {
+	sm := newSessionManager(func(m *Message) (string, bool) {
+		return m.Header.TerminalPhoneNo, true
+	})
+	go sm.run()
+
+	// 1. 传入 nil ActiveMessage 返回错误且不影响 sessionManager 继续服务
+	if reply := sm.write(nil); reply == nil || reply.ExtensionFields.Err == nil {
+		t.Fatalf("write(nil) expected error, got %+v", reply)
+	}
+
+	// 2. join 深拷贝 Header.Property，后续修改首包 Property 不污染会话 header
+	msg := newTerminalMessage(mustDecodeJTMessage(t, heartbeatPacket), heartbeatPacket)
+	activeCh := make(chan *ActiveMessage, 1)
+	key, err := sm.join(msg, activeCh)
+	if err != nil {
+		t.Fatalf("join err = %v", err)
+	}
+	msg.Header.Property.PacketFragmented = 1
+
+	done := make(chan *jt808.Header, 1)
+	go func() {
+		active := <-activeCh
+		done <- active.header
+		active.replyChan <- &Message{Command: consts.T0001GeneralRespond}
+	}()
+
+	reply := sm.write(NewActiveMessage(key, consts.P8201QueryLocation, nil, time.Second))
+	if reply.ExtensionFields.Err != nil {
+		t.Fatalf("write err = %v", reply.ExtensionFields.Err)
+	}
+	gotHeader := <-done
+	if gotHeader.Property == msg.Header.Property {
+		t.Fatal("session header must not share Property pointer with join message")
+	}
+	if gotHeader.Property.PacketFragmented != 0 {
+		t.Fatalf("session header Property.PacketFragmented = %d, want 0", gotHeader.Property.PacketFragmented)
+	}
+}
+
+func TestOptions_nilFuncGuards(t *testing.T) {
+	opts := newOptions([]Option{
+		{},
+		WithKeyFunc(nil),
+		WithCustomHandleFunc(nil),
+		WithCustomActiveRespondHandlerFunc(nil),
+		WithCustomTerminalEventer(nil),
+	})
+	msg := newTerminalMessage(mustDecodeJTMessage(t, heartbeatPacket), heartbeatPacket)
+	if key, ok := opts.KeyFunc(msg); !ok || key != "12345678901" {
+		t.Fatalf("KeyFunc got (%q, %v)", key, ok)
+	}
+	if opts.CustomHandleFunc() == nil {
+		t.Fatal("CustomHandleFunc returned nil")
+	}
+	if opts.CustomActiveRespondHandlerFunc() == nil {
+		t.Fatal("CustomActiveRespondHandlerFunc returned nil")
+	}
+	if opts.CustomTerminalEventerFunc() == nil {
+		t.Fatal("CustomTerminalEventerFunc returned nil")
+	}
+}
