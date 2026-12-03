@@ -13,6 +13,7 @@ import (
 
 type meT0801 struct {
 	model.T0x0801
+	mu                  sync.Mutex
 	phone               string
 	once                sync.Once
 	file                *os.File
@@ -71,6 +72,8 @@ func (t *meT0801) OnReadExecutionEvent(msg *service.Message) {
 		name := fmt.Sprintf("./%s_0801.log", t.phone)
 		t.file, _ = os.OpenFile(name, os.O_CREATE|os.O_RDWR|os.O_TRUNC, os.ModePerm)
 	})
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	_, _ = t.file.WriteString(fmt.Sprintf("read %x\n", msg.ExtensionFields.TerminalData))
 
 	if msg.Header.SubPackageNo == 1 { // 需要关闭过滤分包的 service.WithHasSubcontract(false),
@@ -100,6 +103,8 @@ func (t *meT0801) OnWriteExecutionEvent(msg service.Message) {
 		name := fmt.Sprintf("./%s_0801.log", t.phone)
 		t.file, _ = os.OpenFile(name, os.O_CREATE|os.O_RDWR|os.O_TRUNC, os.ModePerm)
 	})
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	_, _ = t.file.WriteString(fmt.Sprintf("write %x\n", msg.ExtensionFields.PlatformData))
 }
 
@@ -108,21 +113,25 @@ func (t *meT0801) ReplyProtocol() consts.JT808CommandType {
 }
 
 func (t *meT0801) HasReply() bool {
-	defer func() {
-		t.subcontractComplete = false
-	}()
-	return t.subcontractComplete
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	res := t.subcontractComplete
+	t.subcontractComplete = false
+	return res
 }
 
 func (t *meT0801) ReplyBody(jtMsg *jt808.JTMessage) ([]byte, error) {
-	_ = t.Parse(jtMsg)
+	var tmp model.T0x0801
+	_ = tmp.Parse(jtMsg)
 	p8800 := model.P0x8800{
-		MultimediaID: t.MultimediaID,
+		MultimediaID: tmp.MultimediaID,
 	}
+	t.mu.Lock()
 	if len(t.repairPacketSeq) > 0 {
 		p8800.AgainPackageCount = byte(len(t.repairPacketSeq))
 		p8800.AgainPackageList = append(p8800.AgainPackageList, t.repairPacketSeq...)
 		t.repairPacketSeq = t.repairPacketSeq[0:0]
 	}
+	t.mu.Unlock()
 	return p8800.Encode(), nil
 }

@@ -35,11 +35,12 @@ func (a *Auth) OnReadExecutionEvent(_ *service.Message) {}
 func (a *Auth) OnWriteExecutionEvent(_ service.Message) {}
 
 func (a *Auth) ReplyBody(jtMsg *jt808.JTMessage) ([]byte, error) {
-	if err := a.Parse(jtMsg); err != nil {
+	var tmp model.T0x0102
+	if err := tmp.Parse(jtMsg); err != nil {
 		return nil, err
 	}
 	result := byte(2)
-	if a.AuthCode == a.VerifyInfo.Code {
+	if tmp.AuthCode == a.VerifyInfo.Code {
 		result = 0
 	}
 	if !a.VerifyInfo.Verify { // 不校验验证码

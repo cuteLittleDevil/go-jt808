@@ -9,6 +9,12 @@ import (
 )
 
 type (
+	// Handler 单个指令的处理器接口。
+	//
+	// 并发约定：
+	//   同一连接上的 Handler 实例会被 reader 协程（OnReadExecutionEvent）和
+	//   write 协程（HasReply / ReplyBody / OnWriteExecutionEvent / 主动下发时的 OnReadExecutionEvent）并发调用。
+	//   如果实现内部持有可变字段，请自行加锁或在 ReplyBody 中使用局部结构体解析.
 	Handler interface {
 		JT808Handler
 		Eventer
@@ -22,6 +28,12 @@ type (
 		ReplyProtocol() consts.JT808CommandType           // 终端主动上传的情况 回复的协议类型
 	}
 
+	// TerminalEventer 单连接维度的终端事件处理器接口。
+	//
+	// 并发约定：
+	//   同一连接上的 TerminalEventer 实例会被 reader 协程和 write 协程并发调用
+	//   （例如上行报文在 reader 触发 OnReadExecutionEvent，主动下发在 write 触发 OnReadExecutionEvent），
+	//   若实现内部包含共享可变状态，请自行保证并发安全.
 	TerminalEventer interface {
 		OnJoinEvent(msg *Message, key string, err error) // 终端加入事件
 		OnLeaveEvent(key string)                         // 终端离开事件

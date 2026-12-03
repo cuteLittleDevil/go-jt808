@@ -95,6 +95,7 @@ sequenceDiagram
 **阶段细节与约定：**
 - **按需解析约定**：框架解码仅解析消息头（`Header`）并校验异或码，**不会自动调用 `Handler.Parse`**。业务若需读取报文体字段，应在 `OnReadExecutionEvent` 中显式调用 `_ = h.Parse(msg.JTMessage)`。
 - **零拷贝复用约定**：默认所有非分包重组上行指令在入队前深拷贝 `Body` / `TerminalData`，在 `OnWriteExecutionEvent` 中可直接安全读取；高并发场景可通过 `WithNoCloneCommands` 指定不拷贝的高频指令（如 `0x0002`、`0x0200`、`0x0704`），命中后会在 `OnReadExecutionEvent` 之后将这两个字段置为 `nil` 以消除竞态，如需在写事件中使用业务字段可通过 `msg.ExtensionFields.CustomData` 传递。
+- **并发调用约定**：单连接采用 `reader` + `write` 双协程模型，同一个 `TerminalEventer` 或 `Handler` 实例会被两个协程并发调用（`reader` 调用 `OnJoinEvent` / `OnLeaveEvent` / `OnNotSupportedEvent` 及上行 `OnReadExecutionEvent`，`write` 调用主动下发 `OnReadExecutionEvent` / `HasReply` / `ReplyBody` / `OnWriteExecutionEvent`）。若自定义实现中维护了可变字段，须自行加锁或在 `ReplyBody` 中使用局部结构体解析。
 
 ---
 
