@@ -591,7 +591,7 @@ func TestConnection_zeroCopyHighFreqUplinkAndActiveNoRace(t *testing.T) {
 }
 
 func TestConnection_maxFrameBufferSize(t *testing.T) {
-	// 1. 默认 1023*2 阈值：未达上限不断开，凑满 2046 字节立即断开
+	// 1. 默认 1023*3 阈值：未达上限不断开，凑满 3069 字节立即断开
 	_, conn, clientConn, events := newPipeTestConnection(t)
 	part1 := append([]byte{0x7e}, bytes.Repeat([]byte{0x01}, 999)...)
 	part2 := bytes.Repeat([]byte{0x02}, 1000)
@@ -599,10 +599,10 @@ func TestConnection_maxFrameBufferSize(t *testing.T) {
 	_, _ = clientConn.Write(part2)
 	select {
 	case <-conn.finallyCompleteChan:
-		t.Fatal("closed prematurely before reaching 1023*2")
+		t.Fatal("closed prematurely before reaching 1023*3")
 	case <-time.After(20 * time.Millisecond):
 	}
-	_, _ = clientConn.Write(bytes.Repeat([]byte{0x03}, 1023*2-len(part1)-len(part2)))
+	_, _ = clientConn.Write(bytes.Repeat([]byte{0x03}, 1023*3-len(part1)-len(part2)))
 	_ = waitChan(t, events.left, time.Second)
 	<-conn.finallyCompleteChan
 	if _, err := clientConn.Read(make([]byte, 8)); !errors.Is(err, io.EOF) {
@@ -615,7 +615,7 @@ func TestConnection_maxFrameBufferSize(t *testing.T) {
 	<-conn64.finallyCompleteChan
 
 	_, connUnlimited, clientUnlimited, _ := startRawPipeConn(t, nil, WithMaxFrameBufferSize(0))
-	_, _ = clientUnlimited.Write(append([]byte{0x7e}, bytes.Repeat([]byte{0x01}, 1023*2+100)...))
+	_, _ = clientUnlimited.Write(append([]byte{0x7e}, bytes.Repeat([]byte{0x01}, 1023*3+100)...))
 	select {
 	case <-connUnlimited.finallyCompleteChan:
 		t.Fatal("closed unexpectedly when MaxFrameBufferSize=0")

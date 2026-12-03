@@ -11,8 +11,8 @@ const (
 	defaultNetwork           = "tcp"         // 服务默认网络协议
 	defaultFilterSubcontract = true          // 是否过滤分包的情况
 	defaultTimeout           = 0             // 默认不开启超时检测
-	// defaultMaxFrameBufferSize 粘包缓冲区默认上限 JT808单包最大1023 2倍仍未组成完整帧视为异常.
-	defaultMaxFrameBufferSize = 1023 * 2
+	// defaultMaxFrameBufferSize 粘包缓冲区默认上限 JT808单包最大1023 留足2019版头与转义余量 3倍仍未组成完整帧视为异常.
+	defaultMaxFrameBufferSize = 1023 * 3
 )
 
 type (
@@ -40,7 +40,7 @@ type (
 		IdleTimeout time.Duration
 		// OnTerminalTimeoutEvent 空闲超时事件，设置IdleTimeout时触发
 		OnTerminalTimeoutEvent func(TerminalTimeout)
-		// MaxFrameBufferSize 粘包缓冲区(7e...未结束的数据)最大字节数,达到后断开连接 默认1023*2.
+		// MaxFrameBufferSize 粘包缓冲区(7e...未结束的数据)最大字节数,达到后断开连接 默认1023*3.
 		MaxFrameBufferSize int
 	}
 
@@ -166,16 +166,14 @@ func WithCustomTerminalEventer(customTerminalEventerFunc func() TerminalEventer)
 //	}),
 func WithTerminalTimeout(idleTimeout time.Duration, onTimeoutEvent func(TerminalTimeout)) Option {
 	return Option{F: func(o *Options) {
-		if idleTimeout > 0 {
-			o.IdleTimeout = idleTimeout
-		}
+		o.IdleTimeout = max(idleTimeout, 0)
 		if onTimeoutEvent != nil {
 			o.OnTerminalTimeoutEvent = onTimeoutEvent
 		}
 	}}
 }
 
-// WithMaxFrameBufferSize 设置粘包缓冲区最大字节数,默认1023*2.
+// WithMaxFrameBufferSize 设置粘包缓冲区最大字节数,默认1023*3.
 // 收到的数据(如7e开头但迟迟没有结束的7e,或非0x7e开头的异常数据)无法组成完整帧时会暂存在缓冲区,
 // 暂存数据达到该值时断开TCP连接,防止异常数据导致内存无限增长. size<=0表示不限制.
 func WithMaxFrameBufferSize(size int) Option {

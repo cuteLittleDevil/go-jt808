@@ -15,8 +15,8 @@ import (
 func TestOptions_andDefaultEventer(t *testing.T) {
 	// 1. 默认选项与默认事件实现覆盖
 	gDefault := New()
-	if gDefault.opts.MaxFrameBufferSize != 1023*2 {
-		t.Fatalf("default MaxFrameBufferSize = %d, want %d", gDefault.opts.MaxFrameBufferSize, 1023*2)
+	if gDefault.opts.MaxFrameBufferSize != 1023*3 {
+		t.Fatalf("default MaxFrameBufferSize = %d, want %d", gDefault.opts.MaxFrameBufferSize, 1023*3)
 	}
 	msg := newTerminalMessage(mustDecodeJTMessage(t, heartbeatPacket), heartbeatPacket)
 	if key, ok := gDefault.opts.KeyFunc(msg); !ok || key != "12345678901" {

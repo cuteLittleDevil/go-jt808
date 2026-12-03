@@ -180,4 +180,12 @@ func TestOptions_nilFuncGuards(t *testing.T) {
 	if opts.CustomTerminalEventerFunc() == nil {
 		t.Fatal("CustomTerminalEventerFunc returned nil")
 	}
+
+	resetOpts := newOptions([]Option{
+		WithTerminalTimeout(30*time.Second, func(TerminalTimeout) {}),
+		WithTerminalTimeout(0, nil),
+	})
+	if resetOpts.IdleTimeout != 0 {
+		t.Fatalf("IdleTimeout = %v, want 0 after reset", resetOpts.IdleTimeout)
+	}
 }

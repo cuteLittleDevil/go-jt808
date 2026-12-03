@@ -46,9 +46,10 @@ flowchart TB
 ```
 
 ### 连接级关键保护机制
-1. **粘包缓冲上限保护**：终端发送未闭合的 `0x7e...` 数据或非 `0x7e` 异常字节流时，`FrameReader.Pending()` 达到 `MaxFrameBufferSize`（默认 `1023 * 2 = 2046` 字节）会立即断开连接，防止异常连接无限占用内存。
+1. **粘包缓冲上限保护**：终端发送未闭合的 `0x7e...` 数据或非 `0x7e` 异常字节流时，`FrameReader.Pending()` 达到 `MaxFrameBufferSize`（默认 `1023 * 3 = 3069` 字节，已为 2019 版包头与转义预留余量）会立即断开连接，防止异常连接无限占用内存。
 2. **慢终端隔离**：`sessionManager` 向终端 `activeMsgChan`（容量 10）投递主动消息时采用非阻塞 `select`，单个终端网络淤塞满队列时立即向调用方返回 `ErrActiveQueueFull`，绝不阻塞其他终端的上下线与指令下发。
 3. **写超时主动断连**：所有下行写操作均经过 `writeData` 设置写截止时间（默认 `10s`），发生 `os.ErrDeadlineExceeded` 时主动关闭底层连接，唤醒 `reader` 走标准下线清理流程。
+4. **常驻会话管理协程约定**：`GoJT808` 定位为随进程常驻的服务实例，`New()` 启动的全局 `sessionManager.run()` 协程设计为永不主动关闭（不提供 `Close`/`Stop` 关闭入口），生命周期随进程统一托管。
 
 ---
 
@@ -183,7 +184,7 @@ sequenceDiagram
 | `WithNetwork(network)` | `"tcp"` | 网络协议类型 |
 | `WithKeyFunc(fn)` | `Header.TerminalPhoneNo` | 自定义终端唯一会话标识（返回 `ok=false` 时暂不注册会话但保持连接继续处理报文，待后续报文返回 `ok=true` 再上线；若 `key` 已在线则断开重复连接） |
 | `WithHasSubcontract(filter)` | `true` | 是否过滤未重组完成的中间分包读写事件与默认回复 |
-| `WithMaxFrameBufferSize(size)` | `1023 * 2` (`2046`) | 粘包缓冲区最大未闭合字节数，达到即断开连接（`<= 0` 不限制） |
+| `WithMaxFrameBufferSize(size)` | `1023 * 3` (`3069`) | 粘包缓冲区最大未闭合字节数，达到即断开连接（`<= 0` 不限制） |
 | `WithTerminalTimeout(idle, fn)` | `0`（关闭） | 读空闲超时时长及超时回调 `func(TerminalTimeout)` |
 | `WithCustomTerminalEventer(fn)` | `defaultTerminalEvent` | 自定义连接级事件（每个新连接调用一次工厂函数创建独立实例） |
 | `WithCustomHandleFunc(fn)` | 空 | 覆盖或扩展单连接指令处理器 `map[JT808CommandType]Handler` |
@@ -234,7 +235,7 @@ func (l *myLocation) OnWriteExecutionEvent(_ service.Message) {}
 func main() {
 	goJt808 := service.New(
 		service.WithHostPorts("0.0.0.0:8080"),
-		service.WithMaxFrameBufferSize(1023*2),
+		service.WithMaxFrameBufferSize(1023*3),
 		service.WithTerminalTimeout(60*time.Second, func(t service.TerminalTimeout) {
 			slog.Info("idle timeout", slog.String("key", t.Key), slog.String("addr", t.Address))
 		}),
