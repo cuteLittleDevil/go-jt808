@@ -48,8 +48,8 @@ type (
 		// activeTimeoutChan 主动下发超时通知通道（不主动关闭，避免关闭竞态 panic）.
 		activeTimeoutChan chan *activeRecord
 		// key 当前连接对应的终端唯一标识（默认是 SIM 卡号），
-		// 由 onJoinEvent 回调函数返回后赋值.
-		key string
+		// 由 onJoinEvent 回调函数返回后赋值，使用 atomic.Pointer 保证 reader 与 write 协程间并发安全.
+		key atomic.Pointer[string]
 	}
 
 	activeRecord struct {
@@ -98,10 +98,18 @@ func newConnection(params connectionParams) *connection {
 		activeMsgChan:         make(chan *ActiveMessage, 10), // 主动下发指令队列
 		activeTimeoutChan:     make(chan *activeRecord, 10),  // 主动下发超时通知队列
 		reissuePackChan:       make(chan *Message, 10),       // 补发包队列
-
-		// 初始状态
-		key: "", // 终端唯一标识，注册成功后由 joinFunc 填充
 	}
+}
+
+func (c *connection) getKey() string {
+	if p := c.key.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
+func (c *connection) setKey(key string) {
+	c.key.Store(&key)
 }
 
 func (c *connection) run() {
@@ -145,7 +153,7 @@ func (c *connection) reader() {
 				if !join {
 					if err := c.joinHandle(msgs[0]); err == nil {
 						join = true
-						c.timeout.Key = c.key
+						c.timeout.Key = c.getKey()
 					} else if errors.Is(err, _errKeyExist) {
 						slog.Warn("key",
 							slog.String("effective data", fmt.Sprintf("%x", effectiveData)),
@@ -163,7 +171,7 @@ func (c *connection) reader() {
 			// 粘包缓冲区未组成完整帧的数据过多 说明数据异常 断开连接防止内存无限增长
 			if pending := pack.frameReader.Pending(); c.maxFrameBufferSize > 0 && pending >= c.maxFrameBufferSize {
 				slog.Warn("frame buffer overflow",
-					slog.String("key", c.key),
+					slog.String("key", c.getKey()),
 					slog.Int("pending", pending),
 					slog.Int("max", c.maxFrameBufferSize))
 				return
@@ -200,7 +208,7 @@ func (c *connection) handleReadError(err error, join bool) {
 func (c *connection) joinHandle(msg *Message) error {
 	key, err := c.onJoinEvent(msg, c.activeMsgChan)
 	if err == nil {
-		c.key = key
+		c.setKey(key)
 	}
 
 	c.terminalEvent.OnJoinEvent(msg, key, err)
@@ -209,7 +217,7 @@ func (c *connection) joinHandle(msg *Message) error {
 
 func (c *connection) handleMessages(msgs []*Message) {
 	for _, msg := range msgs {
-		msg.Key = c.key
+		msg.Key = c.getKey()
 		if handler, ok := c.handles[msg.Command]; ok {
 			msg.Handler = handler
 			if msg.Command == consts.P8003ReissueSubcontractingRequest {
@@ -300,13 +308,14 @@ func (c *connection) drainBeforeExit(record map[uint16]*activeRecord, done <-cha
 
 // stop 执行连接关闭流程：下线通知、关闭 TCP 连接、通知写协程收尾.
 func (c *connection) stop(join bool) {
+	key := c.getKey()
 	if join {
-		c.onLeaveEvent(c.key)
-		c.terminalEvent.OnLeaveEvent(c.key)
+		c.onLeaveEvent(key)
+		c.terminalEvent.OnLeaveEvent(key)
 	}
 	if err := c.conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
 		slog.Warn("conn close fail",
-			slog.String("key", c.key),
+			slog.String("key", key),
 			slog.Any("err", err))
 	}
 	close(c.finallyCompleteChan)
@@ -319,7 +328,7 @@ func (c *connection) defaultReplyEvent(msg *Message) {
 	body, err := msg.ReplyBody(msg.JTMessage)
 	if err != nil {
 		slog.Warn("reply body fail",
-			slog.String("key", c.key),
+			slog.String("key", c.getKey()),
 			slog.Any("command", msg.Command),
 			slog.Any("seq", msg.ExtensionFields.TerminalSeq),
 			slog.Any("err", err))
@@ -340,7 +349,7 @@ func (c *connection) onReissueSubcontractingEvent(msg *Message) {
 		msg.JTMessage.Header, consts.P8003ReissueSubcontractingRequest, msg.JTMessage.Body)
 	if len(packets) != 1 { // 分包补传的报文固定大小，不会分包
 		slog.Warn("onReissueSubcontractingEvent",
-			slog.String("key", c.key),
+			slog.String("key", c.getKey()),
 			slog.Int("packets", len(packets)),
 			slog.Any("data", fmt.Sprintf("%x", msg.JTMessage.Body)))
 		return
@@ -488,7 +497,7 @@ func (c *connection) writeData(data []byte) error {
 	_, err := c.conn.Write(data)
 	if errors.Is(err, os.ErrDeadlineExceeded) {
 		slog.Warn("write timeout, close connection",
-			slog.String("key", c.key),
+			slog.String("key", c.getKey()),
 			slog.Any("err", err))
 		_ = c.conn.Close()
 	}
@@ -520,7 +529,7 @@ func (c *connection) sendPackets(packets [][]byte, logErr bool) ([]byte, error) 
 		if err := c.writeData(data); err != nil {
 			if logErr {
 				slog.Warn("write fail",
-					slog.String("key", c.key),
+					slog.String("key", c.getKey()),
 					slog.String("data", fmt.Sprintf("%x", data)),
 					slog.Any("err", err))
 			}

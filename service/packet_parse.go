@@ -132,8 +132,17 @@ func (p *packageParse) completePack(msg *Message) (*Message, bool) {
 		data = append(data, slot...)
 	}
 	delete(p.records, id)
-	completeMsg := newTerminalMessage(msg.JTMessage, data)
-	completeMsg.Body = data
+	completeHeader := *msg.JTMessage.Header
+	if msg.JTMessage.Header.Property != nil {
+		completeProperty := *msg.JTMessage.Header.Property
+		completeHeader.Property = &completeProperty
+	}
+	completeJTMsg := &jt808.JTMessage{
+		Header:     &completeHeader,
+		VerifyCode: msg.JTMessage.VerifyCode,
+		Body:       data,
+	}
+	completeMsg := newTerminalMessage(completeJTMsg, data)
 	completeMsg.ExtensionFields.SubcontractComplete = true
 	return completeMsg, true
 }

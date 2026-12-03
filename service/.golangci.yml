@@ -45,6 +45,9 @@ issues:
     - linters:
         - funlen
       source: "createDefaultRespondHandle"
+    - linters:
+        - funlen
+      source: "completePack"
 
 output:
   # See the dedicated "output" documentation section.

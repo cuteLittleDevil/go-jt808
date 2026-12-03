@@ -160,10 +160,18 @@ func Test_packageParse_subcontractLifecycle(t *testing.T) {
 		t.Fatalf("unexpected P8003 decoded header/data: %s", hbMsgs[1].Header.String())
 	}
 
-	// 4. 补齐第2包后完成重组
+	// 4. 补齐第2包后完成重组，且末包与完整总包不共享 JTMessage/Header/Body
 	doneMsgs, err := p.parse(packets[1])
 	if err != nil || len(doneMsgs) != 2 || !doneMsgs[1].ExtensionFields.SubcontractComplete {
 		t.Fatalf("expected completed subcontract message, got len=%d err=%v", len(doneMsgs), err)
+	}
+	if doneMsgs[0].JTMessage == doneMsgs[1].JTMessage ||
+		doneMsgs[0].JTMessage.Header == doneMsgs[1].JTMessage.Header ||
+		doneMsgs[0].JTMessage.Header.Property == doneMsgs[1].JTMessage.Header.Property {
+		t.Fatal("completeMsg must not share JTMessage, Header, or Property pointers with last subpackage")
+	}
+	if !reflect.DeepEqual(doneMsgs[0].Body, body[1000:]) {
+		t.Fatalf("last subpackage body len=%d, want %d", len(doneMsgs[0].Body), len(body[1000:]))
 	}
 	if !reflect.DeepEqual(doneMsgs[1].Body, body) {
 		t.Fatalf("reassembled body len=%d, want %d", len(doneMsgs[1].Body), len(body))

@@ -651,3 +651,72 @@ func TestConnection_writeTimeoutClosesStuckConnection(t *testing.T) {
 	_ = waitChan(t, events2.left, time.Second)
 	<-conn2.finallyCompleteChan
 }
+
+func TestSubcontractNoFilterNoDataRace(t *testing.T) {
+	_, conn, client, events := startRawPipeConn(t, nil, WithHasSubcontract(false))
+
+	base := mustDecodeJTMessage(t, heartbeatPacket)
+	header := base.Header
+	header.ReplyID = uint16(consts.T0801MultimediaDataUpload)
+	header.PlatformSerialNumber = 1
+
+	body := bytes.Repeat([]byte{0xab}, 1500)
+	packets := header.EncodePackets(body)
+	if len(packets) != 2 {
+		t.Fatalf("expected 2 packets, got %d", len(packets))
+	}
+
+	// 连续发送两个分包，reader 处理完整包 Header 的同时 write 正在对末包编码应答
+	_, _ = client.Write(packets[0])
+	_ = readPacket(t, client, time.Second)
+	_, _ = client.Write(packets[1])
+	// 未过滤模式下末包与完整总包都会触发默认应答
+	_ = readPacket(t, client, time.Second)
+	_ = readPacket(t, client, time.Second)
+
+	_ = client.Close()
+	_ = waitChan(t, events.left, time.Second)
+	<-conn.finallyCompleteChan
+}
+
+func TestConnectionKeyConcurrentReadWriteNoRace(t *testing.T) {
+	var allowJoin sync.Once
+	var joinedOnce bool
+	var mu sync.Mutex
+
+	// 首包 KeyFunc 返回 false（write 协程处理首包回复失败时读 key），次包返回 true（reader 写 key）
+	_, conn, client, events := startRawPipeConn(
+		t,
+		nil,
+		WithKeyFunc(func(msg *Message) (string, bool) {
+			mu.Lock()
+			defer mu.Unlock()
+			if !joinedOnce {
+				allowJoin.Do(func() { joinedOnce = true })
+				return "", false
+			}
+			return msg.Header.TerminalPhoneNo, true
+		}),
+		WithCustomHandleFunc(func() map[consts.JT808CommandType]Handler {
+			return map[consts.JT808CommandType]Handler{
+				consts.T0002HeartBeat: &recordingHandler{
+					protocol: consts.T0002HeartBeat,
+					replyErr: errors.New("trigger key read in write goroutine"),
+				},
+			}
+		}),
+	)
+
+	_, _ = client.Write(heartbeatPacket)
+	_, _ = client.Write(heartbeatPacket)
+	if gotKey := waitChan(t, events.joined, time.Second); gotKey != "" {
+		t.Fatalf("first join key = %q, want empty", gotKey)
+	}
+	if gotKey := waitChan(t, events.joined, time.Second); gotKey != "12345678901" {
+		t.Fatalf("second join key = %q, want 12345678901", gotKey)
+	}
+
+	_ = client.Close()
+	_ = waitChan(t, events.left, time.Second)
+	<-conn.finallyCompleteChan
+}

@@ -117,6 +117,7 @@ flowchart LR
 1. **首包为准**：仅当 `seq == 1` 到达时创建分包记录（若同指令 ID 存在未完成的旧记录则覆盖）；首包丢失时后续孤儿分包直接忽略。`add` 时会深拷贝初始 `Header`，避免后续补传改写污染已分发的首包消息。
 2. **分包过滤（`WithHasSubcontract`）**：默认 `true`。未重组完成的中间分包不会触发 `OnReadExecutionEvent`、`OnWriteExecutionEvent` 及默认应答；重组完成后的总包携带完整 `Body` 触发一次完整读写生命周期。
 3. **`255` 分批补传**：`0x8003` 的重传包总数字段为 `BYTE`（上限 `255`），当缺失分包超过 `255` 个时单次最多请求前 `255` 个，剩余缺失序号在后续 `5s` 周期继续补传。
+4. **非空分包体约定**：分包重组内部以槽位字节长度是否为 `0` 判断对应分包是否到达，默认所有实际业务分包的消息体均非空，不额外兼容空消息体分包场景。
 
 ---
 
@@ -166,7 +167,7 @@ sequenceDiagram
 3. **连接断开排空收尾（`drainBeforeExit`）**：当连接在等待应答期间断开时，`reader` 关闭 `finallyCompleteChan`，`write` 协程退出前严格按三步收尾：
    - 先排空 `terminalUplinkMsgChan`，若终端断线前已发回匹配应答则优先正常完成；
    - 再排空 `activeMsgChan`，对尚未发出的指令执行发送（因连接已关，立即以 `ErrWriteDataFail` 收尾返回）；
-   - 最后等待 `record` 中剩余在途请求超时归零并逐一写入 `replyChan`，保证业务侧阻塞调用的 `SendActiveMessage` 必定返回，不会永久挂起。
+   - 最后等待 `record` 中剩余在途请求超时归零并逐一写入 `replyChan`，保证业务侧阻塞调用的 `SendActiveMessage` 必定返回且超时语义一致，不会永久挂起（设计如此，建议根据业务需要合理配置 `OverTimeDuration`，避免设置过长导致断连后收尾等待过久）。
 
 ---
 
