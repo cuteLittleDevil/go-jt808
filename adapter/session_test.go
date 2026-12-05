@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"strings"
 	"sync"
@@ -772,4 +773,130 @@ func TestBackend_UplinkCheckFrameBoundariesAndErrors(t *testing.T) {
 	}
 	cancel()
 	waitSignal(t, done, "drop pending backend exit")
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *syncBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf.Reset()
+}
+
+func TestBackend_DropUplinkLogThrottleAndResetOnRejoin(t *testing.T) {
+	var logBuf syncBuffer
+	origLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
+	t.Cleanup(func() {
+		slog.SetDefault(origLogger)
+	})
+
+	// 1. 队满丢弃：仅第 1、100、200 条打印；队列 9/10 震荡不重置计数
+	b := newBackend(resolvedTerminal{mode: Follower, targetAddr: "throttle-follower"}, nil, nil, nil)
+	for i := 0; i < defaultWriteQueueSize; i++ {
+		if !b.enqueueUplink(testUplinkHeartbeat) {
+			t.Fatalf("fill queue %d failed", i)
+		}
+	}
+	if b.enqueueUplink(testUplinkHeartbeat) {
+		t.Fatal("expected drop #1")
+	}
+	// 模拟队列 9/10 边缘震荡：取出 1 条再入队 1 条成功，不应清零丢包计数
+	<-b.writeQueue
+	if !b.enqueueUplink(testUplinkHeartbeat) {
+		t.Fatal("expected enqueue after pop")
+	}
+	for i := 2; i <= 205; i++ {
+		if b.enqueueUplink(testUplinkHeartbeat) {
+			t.Fatalf("expected drop #%d", i)
+		}
+	}
+	if got := b.droppedUplink.Load(); got != 205 {
+		t.Fatalf("droppedUplink = %d, want 205", got)
+	}
+	logs := logBuf.String()
+	if n := strings.Count(logs, "backend write queue full, drop uplink"); n != 3 {
+		t.Fatalf("drop warn count = %d, want 3\nlogs:\n%s", n, logs)
+	}
+	for _, want := range []string{"dropped=1 ", "dropped=100 ", "dropped=200 "} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("missing %q in logs:\n%s", want, logs)
+		}
+	}
+
+	// 2. rejoin 后汇总输出并清零计数，再次队满时第 1 条重新立即打印
+	logBuf.Reset()
+	var dials atomic.Int32
+	firstFail := make(chan struct{})
+	allowSecond := make(chan struct{})
+	secondReady := make(chan struct{})
+	bRejoin := newBackend(resolvedTerminal{mode: Follower, targetAddr: "throttle-rejoin"},
+		newOptions([]Option{WithTimeoutRetry(15 * time.Millisecond)}), nil,
+		func(_ context.Context, _, _ string) (net.Conn, error) {
+			if dials.Add(1) == 1 {
+				close(firstFail)
+				return nil, errors.New("offline")
+			}
+			<-allowSecond
+			c1, c2 := net.Pipe()
+			t.Cleanup(func() { _ = c2.Close() })
+			return &notifyReadConn{Conn: c1, onRead: secondReady}, nil
+		})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		bRejoin.run(ctx)
+	}()
+
+	waitSignal(t, firstFail, "first dial fail")
+	for i := 0; i < defaultWriteQueueSize+5; i++ {
+		bRejoin.enqueueUplink(testUplinkHeartbeat)
+	}
+	if got := bRejoin.droppedUplink.Load(); got != 5 {
+		t.Fatalf("dropped before rejoin = %d, want 5", got)
+	}
+	close(allowSecond)
+	waitSignal(t, secondReady, "second conn ready")
+
+	rejoinLogs := logBuf.String()
+	if !strings.Contains(rejoinLogs, "msg=rejoin") || !strings.Contains(rejoinLogs, "dropped=5") {
+		t.Fatalf("expected rejoin log with dropped=5, got:\n%s", rejoinLogs)
+	}
+	if got := bRejoin.droppedUplink.Load(); got != 0 {
+		t.Fatalf("dropped after rejoin = %d, want 0", got)
+	}
+
+	// 关闭连接退出，停止消费，再填满队列验证第 1 条丢包立刻再次告警
+	cancel()
+	waitSignal(t, done, "rejoin backend exit")
+	logBuf.Reset()
+	bRejoin.drainWriteQueue()
+	for i := 0; i < defaultWriteQueueSize; i++ {
+		bRejoin.enqueueUplink(testUplinkHeartbeat)
+	}
+	if bRejoin.enqueueUplink(testUplinkHeartbeat) {
+		t.Fatal("expected drop after reset")
+	}
+	afterResetLogs := logBuf.String()
+	if n := strings.Count(afterResetLogs, "backend write queue full, drop uplink"); n != 1 || !strings.Contains(afterResetLogs, "dropped=1 ") {
+		t.Fatalf("expected fresh dropped=1 warn after reset, got:\n%s", afterResetLogs)
+	}
 }

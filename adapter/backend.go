@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cuteLittleDevil/go-jt808/protocol/jt808"
@@ -18,17 +19,20 @@ const (
 	defaultWriteQueueSize = 10
 	// minFrameBytes 一帧至少包含首尾两个 0x7e.
 	minFrameBytes = 2
+	// dropUplinkLogEvery 队满丢弃上行时，首条必打日志，之后每累计该条数再打印一次.
+	dropUplinkLogEvery = 100
 )
 
 type dialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 
 // backend 独占管理单个后端 808 连接的拨号、读写、断连清理与退避重连.
 type backend struct {
-	terminal   resolvedTerminal
-	opts       *Options
-	onReply    func(ctx context.Context, data []byte)
-	dial       dialFunc
-	writeQueue chan []byte
+	terminal      resolvedTerminal
+	opts          *Options
+	onReply       func(ctx context.Context, data []byte)
+	dial          dialFunc
+	writeQueue    chan []byte
+	droppedUplink atomic.Uint64
 }
 
 func newBackend(
@@ -57,9 +61,13 @@ func (b *backend) enqueueUplink(data []byte) bool {
 	case b.writeQueue <- data:
 		return true
 	default:
-		slog.Warn("backend write queue full, drop uplink",
-			slog.String("addr", b.terminal.targetAddr),
-			slog.String("data", formatHexSnippet(data)))
+		dropped := b.droppedUplink.Add(1)
+		if dropped == 1 || dropped%dropUplinkLogEvery == 0 {
+			slog.Warn("backend write queue full, drop uplink",
+				slog.String("addr", b.terminal.targetAddr),
+				slog.Uint64("dropped", dropped),
+				slog.String("data", formatHexSnippet(data)))
+		}
 		return false
 	}
 }
@@ -94,7 +102,9 @@ func (b *backend) run(ctx context.Context) {
 		if reconnecting {
 			// 断线与拨号期间的上行不再保留，重连后只校验新到的数据。
 			b.drainWriteQueue()
-			slog.Info("rejoin", slog.String("addr", b.terminal.targetAddr))
+			slog.Info("rejoin",
+				slog.String("addr", b.terminal.targetAddr),
+				slog.Uint64("dropped", b.droppedUplink.Swap(0)))
 		}
 		b.serveConn(ctx, conn, reconnecting)
 		reconnecting = true
