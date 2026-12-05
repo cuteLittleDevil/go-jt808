@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -898,5 +899,77 @@ func TestBackend_DropUplinkLogThrottleAndResetOnRejoin(t *testing.T) {
 	afterResetLogs := logBuf.String()
 	if n := strings.Count(afterResetLogs, "backend write queue full, drop uplink"); n != 1 || !strings.Contains(afterResetLogs, "dropped=1 ") {
 		t.Fatalf("expected fresh dropped=1 warn after reset, got:\n%s", afterResetLogs)
+	}
+}
+
+func TestBackend_UplinkCheckDropAndAlignLogs(t *testing.T) {
+	var logBuf syncBuffer
+	origLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
+	t.Cleanup(func() {
+		slog.SetDefault(origLogger)
+	})
+
+	// 1. 连续丢弃多种无效字节：仅打印 1 次 drop 告警；首帧对齐后打印 1 次 aligned 汇总总丢弃字节数
+	cli, srv := net.Pipe()
+	defer func() { _ = cli.Close(); _ = srv.Close() }()
+	got := make(chan []byte, 4)
+	pumpConnToChan(srv, got)
+
+	b := newBackend(resolvedTerminal{mode: Leader, targetAddr: "check-align-log"}, nil, nil, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.serveConn(ctx, cli, true)
+	}()
+
+	noise1 := []byte{0x01, 0x02, 0x03}
+	noise2 := []byte{0x04, 0x05}
+	prefix := []byte{0x06, 0x07}
+	b.enqueueUplink(noise1)
+	b.enqueueUplink(noise2)
+	b.enqueueUplink(testBadFrame)
+	b.enqueueUplink(append(bytes.Clone(prefix), testUplinkHeartbeat...))
+
+	if data := waitBytes(t, got); !bytes.Equal(data, testUplinkHeartbeat) {
+		t.Fatalf("got %x, want %x", data, testUplinkHeartbeat)
+	}
+	cancel()
+	waitSignal(t, done, "check align log exit")
+
+	logs := logBuf.String()
+	if n := strings.Count(logs, "uplink frame check drop invalid bytes"); n != 1 {
+		t.Fatalf("drop invalid bytes warn count = %d, want 1\nlogs:\n%s", n, logs)
+	}
+	wantDropped := len(noise1) + len(noise2) + len(testBadFrame) + len(prefix)
+	wantAligned := "uplink frame check aligned"
+	if n := strings.Count(logs, wantAligned); n != 1 ||
+		!strings.Contains(logs, "droppedBytes="+strconv.Itoa(wantDropped)) {
+		t.Fatalf("expected aligned log with droppedBytes=%d, got:\n%s", wantDropped, logs)
+	}
+
+	// 2. 重连首帧即合法：不产生 drop 或 aligned 多余日志
+	logBuf.Reset()
+	cli2, srv2 := net.Pipe()
+	defer func() { _ = cli2.Close(); _ = srv2.Close() }()
+	got2 := make(chan []byte, 4)
+	pumpConnToChan(srv2, got2)
+
+	b2 := newBackend(resolvedTerminal{mode: Leader, targetAddr: "check-clean-log"}, nil, nil, nil)
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		b2.serveConn(ctx2, cli2, true)
+	}()
+	b2.enqueueUplink(testUplinkHeartbeat)
+	if data := waitBytes(t, got2); !bytes.Equal(data, testUplinkHeartbeat) {
+		t.Fatalf("got2 %x, want %x", data, testUplinkHeartbeat)
+	}
+	cancel2()
+	waitSignal(t, done2, "check clean log exit")
+	if cleanLogs := logBuf.String(); strings.Contains(cleanLogs, "uplink frame check") {
+		t.Fatalf("unexpected uplink frame check log on clean first frame:\n%s", cleanLogs)
 	}
 }

@@ -36,6 +36,9 @@ func (a *Adapter) RunContext(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("adapter stopped: %w", err)
+	}
 	addr, err := net.ResolveTCPAddr("tcp", a.opts.Addr)
 	if err != nil {
 		slog.Error("resolve tcp addr error", slog.String("addr", a.opts.Addr), slog.Any("err", err))

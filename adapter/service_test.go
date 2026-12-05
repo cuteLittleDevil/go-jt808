@@ -6,7 +6,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -233,9 +235,33 @@ func TestOptionsAndPrepareTerminals(t *testing.T) {
 	if baseCmds[0] != consts.P9205QueryResourceList {
 		t.Fatalf("original AllowCommands mutated: %v", baseCmds)
 	}
+
+	// 验证空后端列表与无 Leader 配置均触发对应告警日志
+	var warnBuf syncBuffer
+	origLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&warnBuf, nil)))
+	t.Cleanup(func() {
+		slog.SetDefault(origLogger)
+	})
+	_ = New(WithTerminals(Terminal{Mode: Leader, TargetAddr: ""}))
+	if !strings.Contains(warnBuf.String(), "no valid backend terminals configured") {
+		t.Fatalf("expected empty backend warn, got:\n%s", warnBuf.String())
+	}
+	warnBuf.Reset()
+	_ = New(WithTerminals(Terminal{Mode: Follower, TargetAddr: "127.0.0.1:8084"}))
+	if !strings.Contains(warnBuf.String(), "no leader terminal configured") {
+		t.Fatalf("expected no leader warn, got:\n%s", warnBuf.String())
+	}
 }
 
 func TestAdapter_RunAndServe(t *testing.T) {
+	// 0. 传入已取消 ctx 时前置拦截，不执行地址解析与监听
+	canceledCtx, cancelPre := context.WithCancel(context.Background())
+	cancelPre()
+	if err := New(WithHostPorts(":::")).RunContext(canceledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled for pre-canceled ctx, got %v", err)
+	}
+
 	// 1. Run / RunContext 地址解析失败与监听失败
 	New(WithHostPorts(":::")).Run()
 	if err := New(WithHostPorts(":::")).RunContext(context.TODO()); err == nil {

@@ -136,7 +136,11 @@ func (b *backend) serveConn(sessionCtx context.Context, conn net.Conn, uplinkChe
 }
 
 func (b *backend) writeLoop(ctx context.Context, conn net.Conn, uplinkCheck bool) {
-	var pending []byte
+	var (
+		pending      []byte
+		droppedBytes int
+		warnedDrop   bool
+	)
 	for {
 		select {
 		case <-ctx.Done():
@@ -149,16 +153,30 @@ func (b *backend) writeLoop(ctx context.Context, conn net.Conn, uplinkCheck bool
 				continue
 			}
 			pending = append(pending, data...)
-			var matched, ok bool
-			pending, matched, ok = b.writeCheckedUplink(ctx, conn, pending)
-			if !ok {
+			res := b.writeCheckedUplink(ctx, conn, pending)
+			if !res.ok {
 				return
 			}
-			if matched {
+			droppedBytes += res.skipped
+			if res.matched {
 				uplinkCheck = false
+				pending = nil
+				if droppedBytes > 0 {
+					slog.Info("uplink frame check aligned",
+						slog.String("addr", b.terminal.targetAddr),
+						slog.Int("droppedBytes", droppedBytes))
+				}
 				continue
 			}
+			pending = res.pending
+			if !warnedDrop && droppedBytes > 0 {
+				warnedDrop = true
+				slog.Warn("uplink frame check drop invalid bytes",
+					slog.String("addr", b.terminal.targetAddr),
+					slog.Int("droppedBytes", droppedBytes))
+			}
 			if maxBufSize := b.opts.MaxFrameBufferSize; maxBufSize > 0 && len(pending) >= maxBufSize {
+				droppedBytes += len(pending)
 				slog.Warn("uplink frame check overflow",
 					slog.String("addr", b.terminal.targetAddr),
 					slog.Int("pending", len(pending)), slog.Int("max", maxBufSize))
@@ -168,30 +186,49 @@ func (b *backend) writeLoop(ctx context.Context, conn net.Conn, uplinkCheck bool
 	}
 }
 
+type uplinkCheckResult struct {
+	pending []byte
+	skipped int
+	matched bool
+	ok      bool
+}
+
 // writeCheckedUplink 在 buf 里找第一帧校验通过的位置。
 // 通过后从该帧起到 buf 末尾原样写出，返回 matched=true。
 // 没通过的前缀丢掉，还没凑齐的后缀留到下次。
-func (b *backend) writeCheckedUplink(ctx context.Context, conn net.Conn, buf []byte) ([]byte, bool, bool) {
+func (b *backend) writeCheckedUplink(ctx context.Context, conn net.Conn, buf []byte) uplinkCheckResult {
 	originLen := len(buf)
 	for {
 		start := bytes.IndexByte(buf, jt808.FrameSign)
 		if start < 0 {
-			return nil, false, true
+			return uplinkCheckResult{skipped: originLen, ok: true}
 		}
 		buf = buf[start:]
 		if len(buf) < minFrameBytes {
-			return retainPending(buf, originLen), false, true
+			return uplinkCheckResult{
+				pending: retainPending(buf, originLen),
+				skipped: originLen - len(buf),
+				ok:      true,
+			}
 		}
 		end := bytes.IndexByte(buf[1:], jt808.FrameSign)
 		if end < 0 {
-			return retainPending(buf, originLen), false, true
+			return uplinkCheckResult{
+				pending: retainPending(buf, originLen),
+				skipped: originLen - len(buf),
+				ok:      true,
+			}
 		}
 		n := end + minFrameBytes
 		if n > minFrameBytes && jt808.NewJTMessage().Decode(buf[:n]) == nil {
 			if !b.writeBackend(ctx, conn, buf) {
-				return nil, false, false
+				return uplinkCheckResult{}
 			}
-			return nil, true, true
+			return uplinkCheckResult{
+				skipped: originLen - len(buf),
+				matched: true,
+				ok:      true,
+			}
 		}
 		buf = buf[n-1:]
 	}

@@ -133,7 +133,7 @@ func WithIdleTimeout(idleTimeout time.Duration) Option {
 	}}
 }
 
-// WithMaxFrameBufferSize 未闭合帧的字节上限，默认2048*2(<=0表示不限制).
+// WithMaxFrameBufferSize 未闭合帧的字节上限，默认2048*2(<=0表示不限制；生产环境不建议设为<=0，避免后端异常流导致下行缓冲无限增长).
 // 下行：后端数据达到该值仍未组成完整帧时，断开该后端并按 TimeoutRetry 重连.
 // 上行：重连后校验到第一帧通过为止，达到该值则丢掉还没通过的字节，不断开连接.
 func WithMaxFrameBufferSize(size int) Option {

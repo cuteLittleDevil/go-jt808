@@ -55,7 +55,7 @@ func prepareTerminals(terminals []Terminal, globalAllow []consts.JT808CommandTyp
 		seen[t.TargetAddr] = len(resolved)
 		resolved = append(resolved, rt)
 	}
-	warnMultipleLeaders(resolved)
+	warnTerminalConfig(resolved)
 	return resolved
 }
 
@@ -80,12 +80,20 @@ func resolveOneTerminal(t Terminal, globalAllow []consts.JT808CommandType) resol
 	return rt
 }
 
-func warnMultipleLeaders(resolved []resolvedTerminal) {
+func warnTerminalConfig(resolved []resolvedTerminal) {
+	if len(resolved) == 0 {
+		slog.Warn("no valid backend terminals configured")
+		return
+	}
 	leaders := 0
 	for _, rt := range resolved {
 		if rt.mode == Leader {
 			leaders++
 		}
+	}
+	if leaders == 0 {
+		slog.Warn("no leader terminal configured, device will not receive default replies")
+		return
 	}
 	if leaders > 1 {
 		slog.Warn("multiple leader terminals configured, downlink replies may conflict", slog.Int("leaderCount", leaders))
