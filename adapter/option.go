@@ -20,6 +20,13 @@ const (
 	defaultMaxFrameBufferSize = readBufSize * 2
 )
 
+// Options 连接链路与各超时配置的作用范围：
+//
+//	真实终端(设备) ◄── [A段: 终端侧连接] ──► Adapter ◄── [B段: 后端侧连接] ──► 后端808服务
+//	                   • WithIdleTimeout              • WithDialTimeout
+//	                   • WithWriteTimeout             • WithWriteTimeout
+//	                                                  • WithTimeoutRetry
+//	                                                  • WithMaxFrameBufferSize
 type Options struct {
 	Addr               string
 	TimeoutRetry       time.Duration
@@ -56,7 +63,9 @@ func newOptions(opts []Option) *Options {
 		},
 	}
 	for _, op := range opts {
-		op.F(options)
+		if op.F != nil {
+			op.F(options)
+		}
 	}
 	return options
 }
@@ -82,7 +91,8 @@ func WithAllowCommand(commands ...consts.JT808CommandType) Option {
 	}}
 }
 
-// WithTimeoutRetry 自定义各808服务异常断开后多久尝试重新连接 默认10秒(<=0保持默认).
+// WithTimeoutRetry [B段: Adapter -> 后端808] 后端拨号失败或建连后短时断开时的最小重连等待间隔，默认10秒(<=0保持默认).
+// 注意：这是「两次重连之间的冷却间隔」，不是单次拨号耗时上限.
 func WithTimeoutRetry(timeout time.Duration) Option {
 	return Option{F: func(o *Options) {
 		if timeout > 0 {
@@ -91,7 +101,9 @@ func WithTimeoutRetry(timeout time.Duration) Option {
 	}}
 }
 
-// WithDialTimeout 自定义连接后端808服务的拨号超时时间 默认10秒(<=0保持默认).
+// WithDialTimeout [B段: Adapter -> 后端808] 单次TCP三次握手拨号超时上限，默认10秒(<=0保持默认).
+// 仅在网络黑洞/防火墙丢包(对端无响应)时等待满该时间后报 i/o timeout；
+// 若目标端口本机未监听，操作系统会毫秒级返回 connection refused，不会等到 DialTimeout 才失败.
 func WithDialTimeout(timeout time.Duration) Option {
 	return Option{F: func(o *Options) {
 		if timeout > 0 {
@@ -100,7 +112,8 @@ func WithDialTimeout(timeout time.Duration) Option {
 	}}
 }
 
-// WithWriteTimeout 自定义单次TCP写超时时间 默认10秒(<=0保持默认).
+// WithWriteTimeout [A段 & B段: Adapter -> 真实终端 / Adapter -> 后端808] 单次TCP写操作超时，默认10秒(<=0保持默认).
+// A段写真实终端超时会断开整条会话(并回收所有后端连接)；B段写后端超时仅断开该后端并触发重连.
 func WithWriteTimeout(timeout time.Duration) Option {
 	return Option{F: func(o *Options) {
 		if timeout > 0 {
@@ -109,7 +122,9 @@ func WithWriteTimeout(timeout time.Duration) Option {
 	}}
 }
 
-// WithIdleTimeout 设置真实终端连接的读空闲超时时间 默认0表示不启用.
+// WithIdleTimeout [A段: 真实终端 -> Adapter] 真实终端读空闲超时，默认0表示不启用(<=0保持默认).
+// 真实终端超过该时间未发送任何上行数据时，Adapter 主动断开该终端并级联关闭其所有后端连接.
+// 若后端808配置了读空闲超时(如30秒)，建议同步配置相同或略短的 WithIdleTimeout.
 func WithIdleTimeout(idleTimeout time.Duration) Option {
 	return Option{F: func(o *Options) {
 		if idleTimeout > 0 {
@@ -118,9 +133,8 @@ func WithIdleTimeout(idleTimeout time.Duration) Option {
 	}}
 }
 
-// WithMaxFrameBufferSize 设置下行粘包缓冲区最大字节数,默认2048*2.
-// 收到的数据(如7e开头但迟迟没有结束的7e,或非0x7e开头的异常数据)无法组成完整帧时会暂存在缓冲区,
-// 暂存数据达到该值时断开该后端TCP连接并重连,防止异常数据导致内存无限增长. size<=0表示不限制.
+// WithMaxFrameBufferSize [B段: 后端808 -> Adapter] 后端下行粘包缓冲区最大未闭合字节数，默认2048*2(<=0表示不限制).
+// 收到无法组成完整0x7e帧的异常流且暂存字节达到该值时，断开该后端TCP连接并按 TimeoutRetry 退避重连.
 func WithMaxFrameBufferSize(size int) Option {
 	return Option{F: func(o *Options) {
 		o.MaxFrameBufferSize = size

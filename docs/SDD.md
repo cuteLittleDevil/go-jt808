@@ -424,20 +424,21 @@ OnWriteExecutionEvent(Message)     // 写回/主动下发完成等场景；注�
 
 | 项 | 说明 |
 | --- | --- |
-| **描述** | 真实设备连适配器；适配器对每个配置的后端 808 建立模拟连接 |
-| **模式** | **Leader**：读写全通（等同直连）；**Follower**：上行转发，下行默认拒绝，仅 `AllowCommands` 放行 |
-| **输入** | `WithHostPorts`、`WithTerminals(...)`、`WithAllowCommand`、`WithTimeoutRetry` |
-| **输出** | 真实设备与各后端会话镜像；设备断开→模拟全断；模拟断→按 TimeoutRetry 重连 |
+| **描述** | 真实设备连适配器；适配器通过树形 `context` 管理会话与多个后端 808 连接，异步并发拨号、上行同步非阻塞扇出，单后端独占生命周期 |
+| **模式** | **Leader**：读写全通（等同直连）；**Follower**：上行转发，下行默认拒绝，仅全局 `AllowCommand` 与节点 `AllowCommands` 并集放行 |
+| **输入** | `WithHostPorts`、`WithTerminals`、`WithAllowCommand`、`WithDialTimeout`、`WithTimeoutRetry`、`WithWriteTimeout`、`WithIdleTimeout`、`WithMaxFrameBufferSize`；入口 `Run()` / `RunContext(ctx)` |
+| **输出** | 真实设备与各后端会话镜像；设备断开或 `ctx` 取消→级联回收所有在途拨号与后端连接；后端失败或短时秒断→按 `TimeoutRetry` 退避重连，慢节点队满丢弃不阻塞主链路 |
 
 **验收标准：**
 
 | AC ID | 给定 / 当 / 则 |
 | --- | --- |
-| AC-ADP-01-1 | 给定 Leader+Follower 两后端；当设备注册；则两边均可见上行 |
+| AC-ADP-01-1 | 给定 Leader+Follower 两后端；当设备注册；则两边均可见上行（首次异步建连期间首包队列暂存不丢失） |
 | AC-ADP-01-2 | 给定仅 Follower 在线；当设备发业务包；则设备收不到 Leader 默认应答（测试案例约定） |
 | AC-ADP-01-3 | 给定 Follower AllowCommands 含 0x9205；当该后端下发 0x9205；则真实设备收到 |
 | AC-ADP-01-4 | 给定 Follower 下发非允许命令；当转发策略执行；则不写真实设备 |
-| AC-ADP-01-5 | 给定后端断开；当超过 TimeoutRetry；则尝试重连 |
+| AC-ADP-01-5 | 给定后端断开、秒踢或发坏包；当触发重连；则按 `TimeoutRetry` 退避重试，且单后端任意时刻最多 1 条活跃连接 |
+| AC-ADP-01-6 | 给定慢/黑洞 Follower；当真实设备持续上报；则 Leader 上下行不受阻塞，`ctx` 取消后在途拨号与会话立即回收 |
 
 ---
 
@@ -692,7 +693,7 @@ func (l *myLocation) OnWriteExecutionEvent(msg service.Message) {}
 | F-SVC-05 | `service/active_message.go`, `SendActiveMessage`, respond handlers |
 | F-SVC-06 | `service/option.go`, TerminalEventer |
 | F-TERM-* | `terminal/terminal.go`, `handle.go`, `option.go` |
-| F-ADP-* | `adapter/service.go`, `session.go`, `backend.go`, `option.go` |
+| F-ADP-* | `adapter/service.go`, `session.go`, `backend.go`, `option.go`, `terminal.go` |
 | F-ATT-* | `attachment/service.go`, `connection.go`, `package.go`, `file_event.go`, `option.go`, `progress_stage.go` |
 | F-GB-* | `gb28181/client.go`, `server.go`, `sdp.go`, `internal/stream` |
 

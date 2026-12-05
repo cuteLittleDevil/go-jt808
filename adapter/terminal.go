@@ -1,6 +1,8 @@
 package adapter
 
 import (
+	"log/slog"
+
 	"github.com/cuteLittleDevil/go-jt808/shared/consts"
 )
 
@@ -22,14 +24,70 @@ type Terminal struct {
 	AllowCommands []consts.JT808CommandType
 }
 
-func (t *Terminal) allowReply(command consts.JT808CommandType) bool {
-	if t.Mode == Leader {
+// resolvedTerminal 是预处理后的只读后端配置，在多个 session 间安全共享.
+type resolvedTerminal struct {
+	mode       Mode
+	targetAddr string
+	allowSet   map[consts.JT808CommandType]struct{}
+}
+
+func (t *resolvedTerminal) allowReply(command consts.JT808CommandType) bool {
+	if t.mode == Leader {
 		return true
 	}
-	for _, v := range t.AllowCommands {
-		if v == command {
-			return true
+	_, ok := t.allowSet[command]
+	return ok
+}
+
+func prepareTerminals(terminals []Terminal, globalAllow []consts.JT808CommandType) []resolvedTerminal {
+	resolved := make([]resolvedTerminal, 0, len(terminals))
+	seen := make(map[string]int, len(terminals))
+	for _, t := range terminals {
+		if t.TargetAddr == "" {
+			continue
+		}
+		rt := resolveOneTerminal(t, globalAllow)
+		if idx, ok := seen[t.TargetAddr]; ok {
+			slog.Warn("duplicate terminal target addr, override previous", slog.String("addr", t.TargetAddr))
+			resolved[idx] = rt
+			continue
+		}
+		seen[t.TargetAddr] = len(resolved)
+		resolved = append(resolved, rt)
+	}
+	warnMultipleLeaders(resolved)
+	return resolved
+}
+
+func resolveOneTerminal(t Terminal, globalAllow []consts.JT808CommandType) resolvedTerminal {
+	mode := t.Mode
+	if mode != Leader && mode != Follower {
+		slog.Warn("invalid terminal mode, fallback to follower",
+			slog.String("addr", t.TargetAddr),
+			slog.Int("mode", int(mode)))
+		mode = Follower
+	}
+	rt := resolvedTerminal{mode: mode, targetAddr: t.TargetAddr}
+	if mode == Follower {
+		rt.allowSet = make(map[consts.JT808CommandType]struct{}, len(t.AllowCommands)+len(globalAllow))
+		for _, cmd := range t.AllowCommands {
+			rt.allowSet[cmd] = struct{}{}
+		}
+		for _, cmd := range globalAllow {
+			rt.allowSet[cmd] = struct{}{}
 		}
 	}
-	return false
+	return rt
+}
+
+func warnMultipleLeaders(resolved []resolvedTerminal) {
+	leaders := 0
+	for _, rt := range resolved {
+		if rt.mode == Leader {
+			leaders++
+		}
+	}
+	if leaders > 1 {
+		slog.Warn("multiple leader terminals configured, downlink replies may conflict", slog.Int("leaderCount", leaders))
+	}
 }

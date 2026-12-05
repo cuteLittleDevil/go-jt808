@@ -4,10 +4,28 @@
 ![适配原理](../example/adapter/testdata/适配方案.jpg)
 
 1. 真实设备连接到适配器
-2. 适配器向多个后端 808 服务发起模拟连接（上行扇出转发）
-- **Leader 模式**：相当于真实设备直连，后端下发的任何指令均可写回真实设备
-- **Follower 模式**：服务读正常，写受白名单控制 —— 允许下发「全局默认允许列表 `AllowCommand`」与「该节点 `Terminal.AllowCommands`」的并集指令，其余指令（如 `0x8001` 通用应答、`0x8100` 注册应答）丢弃不写回设备
-3. 真实设备断开（或触发空闲超时、写超时）时，对应的后端模拟连接全部断开；单个后端模拟连接断开或拆包异常时，按 `TimeoutRetry` 间隔自动重连
+2. 适配器向多个后端 808 服务发起模拟连接（异步并发建连 + 上行同步非阻塞扇出）
+   - **Leader 模式**：相当于真实设备直连，后端下发的任何指令均可写回真实设备
+   - **Follower 模式**：服务读正常，写受白名单控制 -- 允许下发「全局默认允许列表 `AllowCommand`」与「该节点 `Terminal.AllowCommands`」的并集指令，其余指令（如 `0x8001` 通用应答、`0x8100` 注册应答）丢弃不写回设备
+3. 真实设备断开（或触发空闲超时、写超时、`RunContext` 取消）时，经 `context` 级联取消并回收所有在途拨号与后端连接；单个后端断开或拆包异常时，按 `TimeoutRetry` 退避自动重连
+
+## 运行架构与并发保证
+
+```text
+Adapter.RunContext(rootCtx)
+   │  Accept 真实终端连接（rootCtx 取消即关闭 Listener 并等待会话回收）
+   ▼
+session  ── 派生 sessionCtx（取消即关闭真实终端连接）
+   ├── readLoop   ── 复用读缓冲拷贝 payload，同步非阻塞投递到固定 []*backend
+   ├── writeLoop  ── 消费 replyQueue 写回真实终端，写失败取消整个会话
+   └── []*backend ── 每个后端由单个常驻 goroutine 独占全生命周期：
+                     DialContext -> serveConn(readLoop/writeLoop) -> 退避重连
+```
+
+- **单后端独占生命周期**：每个后端固定由单个 `backend.run` 协程独占管理，旧连接的读写协程完全退出后才发起下一轮重连，杜绝孤儿连接与同一设备双连接互踢。
+- **异步建连与慢节点隔离**：真实终端接入后立即启动读写循环并并发拨号；首次拨号期间上行首包暂存在队列（容量 10）不丢失，重连发起前清空断线期间陈旧积压包；慢 Follower 队满时非阻塞丢弃并告警，不阻塞 Leader 主链路。
+- **防重连风暴**：无论是拨号失败，还是建连后短时间内被对端踢断、拆包失败或粘包溢出，都会补足至 `TimeoutRetry` 间隔后再重连。
+- **配置前置预处理**：`New()` 时一次性完成终端地址去重、白名单转 `map` 复用；空地址跳过，非法 `Mode` 降级为 `Follower` 并告警，重复 `TargetAddr` 或多个 `Leader` 输出告警日志。
 
 ### Follower 默认全局放行指令
 未调用 `adapter.WithAllowCommand(...)` 覆盖时，Follower 默认全局允许向设备下发以下平台主动指令：
@@ -17,18 +35,21 @@
 
 > 若希望禁用全局默认放行列表、仅允许各 Follower 节点通过 `Terminal.AllowCommands` 显式指定的指令，可传入空的 `adapter.WithAllowCommand()`。
 
-## Option 配置项
+## 启动方式与 Option 配置项
 
-| 配置函数 | 默认值 | 说明 |
+- `Adapter.Run()`：阻塞运行直到监听失败退出（兼容常驻进程用法）。
+- `Adapter.RunContext(ctx context.Context) error`：支持传入 `ctx` 优雅停机；`ctx` 取消后立即关闭监听、中断所有在途拨号并等待已有会话清理完毕后返回。
+
+| 配置函数 | 默认值 | 作用连接段与说明 |
 | --- | --- | --- |
 | `WithHostPorts(addr)` | `"0.0.0.0:18080"` | 适配器监听地址 |
 | `WithTerminals(terminals...)` | 空 | 转发目标后端列表（`Leader` / `Follower` 及各自额外放行的 `AllowCommands`） |
 | `WithAllowCommand(cmds...)` | 上述 10 条默认指令 | 覆盖全局 Follower 允许下发的指令列表（传空则清空全局默认列表） |
-| `WithDialTimeout(timeout)` | `10s` | 连接后端 808 服务的 TCP 拨号超时时间 |
-| `WithTimeoutRetry(timeout)` | `10s` | 后端 808 服务连接断开后的重连等待间隔 |
-| `WithWriteTimeout(timeout)` | `10s` | 单次 TCP 写超时时间（真实终端与后端连接均生效，超时断开连接） |
-| `WithIdleTimeout(timeout)` | `0`（不启用） | 真实终端连接的读空闲超时时间，超时未收到上行数据则断开会话 |
-| `WithMaxFrameBufferSize(size)` | `2048 * 2` (`4096`) | 下行粘包缓冲区最大未闭合字节数（如 `0x7e...` 未闭合或非 `0x7e` 异常流），达到即断开该后端连接并重连（`<= 0` 不限制） |
+| `WithDialTimeout(timeout)` | `10s` | **[Adapter -> 后端 808]** 单次 TCP 拨号握手超时上限（`<= 0` 保持默认）。仅在对端丢包/网络黑洞无响应时等待至超时；若本机端口未监听会毫秒级返回 `connection refused`，不会等待该时间 |
+| `WithTimeoutRetry(timeout)` | `10s` | **[Adapter -> 后端 808]** 后端拨号失败或建连后短时断开时的最小重连冷却间隔（`<= 0` 保持默认） |
+| `WithWriteTimeout(timeout)` | `10s` | **[Adapter -> 真实终端 & 后端 808]** 单次 TCP 写超时（`<= 0` 保持默认）。写真实终端超时断开整条会话，写后端超时仅断开该后端并重连 |
+| `WithIdleTimeout(timeout)` | `0`（不启用） | **[真实终端 -> Adapter]** 真实终端读空闲超时（`<= 0` 保持默认）。超时无上行则断开终端并回收全部后端连接；若后端 808 配有读超时（如 30s），建议同步配置 |
+| `WithMaxFrameBufferSize(size)` | `2048 * 2` (`4096`) | **[后端 808 -> Adapter]** 下行粘包缓冲区最大未闭合字节数（`<= 0` 不限制），达到即断开该后端并按 `TimeoutRetry` 退避重连 |
 
 ## 使用案例
 - [代码参考](../example/adapter/main.go)
@@ -40,7 +61,8 @@ func main() {
 		adapter.WithHostPorts(address),
 		// adapter.WithAllowCommand(), // 传空可关闭全局默认放行列表，仅使用下方 Terminal.AllowCommands
 		adapter.WithDialTimeout(10*time.Second),  // 连接后端 808 服务的拨号超时
-		adapter.WithTimeoutRetry(10*time.Second), // 模拟连接断开后 多久重试一次
+		adapter.WithTimeoutRetry(10*time.Second), // 模拟连接断开或短时秒断后的最小重连退避间隔
+		// adapter.WithIdleTimeout(30*time.Second), // 建议与后端 808 读空闲超时保持一致
 		adapter.WithTerminals(
 			adapter.Terminal{
 				Mode:       adapter.Leader,    // 服务和设备之间读写全部正常
@@ -55,6 +77,7 @@ func main() {
 			},
 		),
 	)
+	// 常驻运行使用 Run()；需要优雅停机时可改用 adapterGroup.RunContext(ctx)
 	adapterGroup.Run()
 }
 ```

@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -171,8 +172,8 @@ func waitBytes(t *testing.T, ch <-chan []byte) []byte {
 	}
 }
 
-func TestOptionsAndCreateTerminals(t *testing.T) {
-	adDefault := New()
+func TestOptionsAndPrepareTerminals(t *testing.T) {
+	adDefault := New(Option{})
 	if adDefault.opts.Addr != "0.0.0.0:18080" ||
 		adDefault.opts.DialTimeout != 10*time.Second ||
 		adDefault.opts.TimeoutRetry != 10*time.Second ||
@@ -200,6 +201,9 @@ func TestOptionsAndCreateTerminals(t *testing.T) {
 		WithTerminals(
 			Terminal{Mode: Follower, TargetAddr: "127.0.0.1:8080"},
 			Terminal{Mode: Follower, TargetAddr: "127.0.0.1:8080", AllowCommands: baseCmds},
+			Terminal{Mode: 0, TargetAddr: "127.0.0.1:8081"},
+			Terminal{Mode: Leader, TargetAddr: "127.0.0.1:8082"},
+			Terminal{Mode: Leader, TargetAddr: "127.0.0.1:8083"},
 			Terminal{Mode: Follower, TargetAddr: ""},
 		),
 	)
@@ -209,33 +213,52 @@ func TestOptionsAndCreateTerminals(t *testing.T) {
 		t.Fatalf("unexpected custom opts: %+v", ad.opts)
 	}
 
-	var wg sync.WaitGroup
-	for i := 0; i < 16; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			ts := ad.createTerminals()
-			if len(ts) != 1 || len(ts[0].AllowCommands) != 2 {
-				t.Errorf("unexpected terminals: %+v", ts)
-				return
-			}
-			ts[0].AllowCommands[0] = consts.T0002HeartBeat
-		}()
+	if len(ad.terminals) != 4 {
+		t.Fatalf("unexpected resolved terminals len=%d: %+v", len(ad.terminals), ad.terminals)
 	}
-	wg.Wait()
+	// 验证 8080 被后者覆盖，同时合并了 baseCmds 和全局 AllowCommand，且未污染原切片
+	if !ad.terminals[0].allowReply(consts.P9205QueryResourceList) ||
+		!ad.terminals[0].allowReply(consts.P8001GeneralRespond) ||
+		ad.terminals[0].allowReply(consts.P8103SetTerminalParams) {
+		t.Fatalf("unexpected allowSet for 8080: %+v", ad.terminals[0])
+	}
+	// 非法 Mode=0 降级为 Follower
+	if ad.terminals[1].mode != Follower || !ad.terminals[1].allowReply(consts.P8001GeneralRespond) {
+		t.Fatalf("unexpected fallback mode for 8081: %+v", ad.terminals[1])
+	}
+	// Leader 允许任意指令
+	if !ad.terminals[2].allowReply(consts.T0002HeartBeat) {
+		t.Fatalf("leader should allow all commands")
+	}
 	if baseCmds[0] != consts.P9205QueryResourceList {
 		t.Fatalf("original AllowCommands mutated: %v", baseCmds)
 	}
 }
 
 func TestAdapter_RunAndServe(t *testing.T) {
-	// 1. Run 地址解析失败、监听失败与正常进入 serve 分支
+	// 1. Run / RunContext 地址解析失败与监听失败
 	New(WithHostPorts(":::")).Run()
-	New(WithHostPorts("203.0.113.1:18080")).Run()
-	if probe, err := net.Listen("tcp", "127.0.0.1:0"); err == nil {
-		_ = probe.Close()
-		go New(WithHostPorts("127.0.0.1:0")).Run()
-		time.Sleep(15 * time.Millisecond)
+	if err := New(WithHostPorts(":::")).RunContext(context.TODO()); err == nil {
+		t.Fatal("expected resolve error")
+	}
+	if err := New(WithHostPorts("203.0.113.1:18080")).RunContext(context.Background()); err == nil {
+		t.Fatal("expected listen error")
+	}
+	// 正常启动并通过 ctx 优雅退出，不泄漏监听端口
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- New(WithHostPorts("127.0.0.1:0")).RunContext(ctx)
+	}()
+	time.Sleep(15 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-runDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RunContext did not exit after cancel")
 	}
 
 	// 2. serve 临时错误退避 + 正常接收连接 + ErrClosed 退出
@@ -245,7 +268,16 @@ func TestAdapter_RunAndServe(t *testing.T) {
 	ln.steps <- func() (net.Conn, error) { return nil, errors.New("temporary emfile") }
 	ln.steps <- func() (net.Conn, error) { return srvConn, nil }
 	ln.steps <- func() (net.Conn, error) { return nil, net.ErrClosed }
-	New().serve(ln)
+	New().serve(context.Background(), ln)
+
+	// 3. serve 在临时错误退避期间被 ctx 取消立即退出
+	cancelCtx, cancelServe := context.WithCancel(context.Background())
+	lnCancel := &stubListener{steps: make(chan func() (net.Conn, error), 1)}
+	lnCancel.steps <- func() (net.Conn, error) {
+		cancelServe()
+		return nil, errors.New("temporary emfile")
+	}
+	New().serve(cancelCtx, lnCancel)
 }
 
 func TestLifeCycle(t *testing.T) {
@@ -256,7 +288,13 @@ func TestLifeCycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen adapter: %v", err)
 	}
-	t.Cleanup(func() { _ = in.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	serveDone := make(chan struct{})
+	t.Cleanup(func() {
+		cancel()
+		_ = in.Close()
+		<-serveDone
+	})
 
 	ad := New(
 		WithTimeoutRetry(30*time.Millisecond),
@@ -269,7 +307,10 @@ func TestLifeCycle(t *testing.T) {
 			},
 		),
 	)
-	go ad.serve(in)
+	go func() {
+		defer close(serveDone)
+		ad.serve(ctx, in)
+	}()
 
 	dev, err := net.DialTimeout("tcp", in.Addr().String(), time.Second)
 	if err != nil {
@@ -312,7 +353,7 @@ func TestLifeCycle(t *testing.T) {
 		t.Fatalf("follower 0x9205 got %x, err=%v", got9205, err)
 	}
 
-	// Leader 宕机 → 重启自动重连 → 再次宕机（覆盖重连后生成的 onDead 回调）→ 终端下线回收所有连接
+	// Leader 宕机 → 重启自动重连 → 再次宕机 → 终端下线回收所有连接
 	leaderAddr := leader.addr
 	leader.Close()
 	waitSignal(t, leader.connClose, "leader first close")
@@ -325,7 +366,6 @@ func TestLifeCycle(t *testing.T) {
 	leader = startMockBackend(t, leaderAddr)
 	waitSignal(t, leader.connOpen, "leader rejoin")
 
-	// Accept 返回时 reconnectBackend 可能尚未完成 putBackend，短轮询写入直至重连后的 leader 收到上行
 	deadline := time.Now().Add(2 * time.Second)
 	for received := false; !received; {
 		if _, err := dev.Write(testUplinkHeartbeat); err != nil {
@@ -342,10 +382,8 @@ func TestLifeCycle(t *testing.T) {
 	}
 	_ = waitBytes(t, follower.uplink)
 
-	// 再次关闭重连后的 leader，覆盖 reconnectBackend 内的 onDead 回调
 	leader.Close()
 	waitSignal(t, leader.connClose, "leader second close")
-	time.Sleep(20 * time.Millisecond)
 
 	// 真实终端断开后，follower 模拟连接同步断开
 	_ = dev.Close()

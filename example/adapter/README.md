@@ -5,10 +5,10 @@
 ## 工作原理
 
 1. 真实设备连接到适配器
-2. 适配器向多个 808 服务发起模拟连接：
+2. 适配器并发向多个 808 服务发起模拟连接，上行同步非阻塞扇出（慢 Follower 队满丢弃，不影响 Leader）：
    - `Leader` 模式：相当于真实设备直连，服务和设备之间读写全部正常
    - `Follower` 模式：控制 808 服务下发到真实设备的指令（允许下发全局默认 `AllowCommand` 如 `0x8003`/`0x8103`/`0x9101` 等 10 条指令 + 节点自身的 `AllowCommands`；传空 `adapter.WithAllowCommand()` 可清空全局默认列表）
-3. 真实设备断开则模拟连接全部断开；某个模拟连接断开则按 `WithTimeoutRetry` 间隔自动重试
+3. 真实设备断开、空闲超时或 `RunContext(ctx)` 取消时，经 `context` 级联回收全部在途拨号与后端连接；单个后端断开或短时秒断时，按 `WithTimeoutRetry` 退避自动重连（若后端 808 配有读空闲超时，建议同步配置 `adapter.WithIdleTimeout`）
 
 ## 目录说明
 

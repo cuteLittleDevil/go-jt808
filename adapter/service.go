@@ -1,79 +1,104 @@
 package adapter
 
 import (
+	"context"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"net"
+	"sync"
 	"time"
-
-	"github.com/cuteLittleDevil/go-jt808/shared/consts"
 )
 
+const acceptRetryDelay = 100 * time.Millisecond
+
 type Adapter struct {
-	opts *Options
+	opts      *Options
+	terminals []resolvedTerminal
 }
 
 func New(opts ...Option) *Adapter {
+	options := newOptions(opts)
 	return &Adapter{
-		opts: newOptions(opts),
+		opts:      options,
+		terminals: prepareTerminals(options.Terminals, options.AllowCommand),
 	}
 }
 
-// Run 启动适配器并持续接收真实终端连接。
+// Run 启动适配器并持续接收真实终端连接.
 func (a *Adapter) Run() {
+	_ = a.RunContext(context.Background())
+}
+
+// RunContext 启动适配器并持续接收真实终端连接，直到 ctx 被取消或启动失败.
+func (a *Adapter) RunContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	addr, err := net.ResolveTCPAddr("tcp", a.opts.Addr)
 	if err != nil {
-		slog.Error("resolve tcp addr error",
-			slog.String("addr", a.opts.Addr),
-			slog.Any("err", err))
-		return
+		slog.Error("resolve tcp addr error", slog.String("addr", a.opts.Addr), slog.Any("err", err))
+		return fmt.Errorf("resolve tcp addr %s: %w", a.opts.Addr, err)
 	}
-
 	in, err := net.ListenTCP("tcp", addr)
 	if err != nil {
-		slog.Error("tcp listen fail",
-			slog.Any("addr", addr),
-			slog.Any("err", err))
-		return
+		slog.Error("tcp listen fail", slog.Any("addr", addr), slog.Any("err", err))
+		return fmt.Errorf("tcp listen %s: %w", addr, err)
 	}
-	a.serve(in)
+	a.serve(ctx, in)
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("adapter stopped: %w", err)
+	}
+	return nil
 }
 
-func (a *Adapter) serve(in net.Listener) {
+func (a *Adapter) serve(ctx context.Context, in net.Listener) {
+	defer closeOnDone(ctx, in)()
+
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
 	for {
-		c, err := in.Accept()
+		conn, err := in.Accept()
 		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
 			}
-			slog.Warn("accept fail",
-				slog.Any("err", err))
-			time.Sleep(100 * time.Millisecond) // 如文件描述符耗尽 稍等再重试 避免空转
+			slog.Warn("accept fail", slog.Any("err", err))
+			if !sleepWithContext(ctx, acceptRetryDelay) {
+				return
+			}
 			continue
 		}
 
-		s := newSession(c, a.opts, a.createTerminals())
-		go s.run()
+		sess := newSession(conn, a.opts, a.terminals)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sess.run(ctx)
+		}()
 	}
 }
 
-func (a *Adapter) createTerminals() []Terminal {
-	ts := make([]Terminal, 0, len(a.opts.Terminals))
-	seen := make(map[string]int, len(a.opts.Terminals))
-	for _, t := range a.opts.Terminals {
-		if t.TargetAddr == "" {
-			continue
-		}
-		cmds := make([]consts.JT808CommandType, 0, len(t.AllowCommands)+len(a.opts.AllowCommand))
-		cmds = append(cmds, t.AllowCommands...)
-		cmds = append(cmds, a.opts.AllowCommand...)
-		t.AllowCommands = cmds
-		if idx, ok := seen[t.TargetAddr]; ok {
-			ts[idx] = t
-			continue
-		}
-		seen[t.TargetAddr] = len(ts)
-		ts = append(ts, t)
+func closeOnDone(ctx context.Context, c io.Closer) func() {
+	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+	return func() {
+		stop()
+		_ = c.Close()
 	}
-	return ts
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
 }

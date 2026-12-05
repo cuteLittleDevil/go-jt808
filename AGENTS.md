@@ -33,7 +33,7 @@ shared/consts（零外部依赖：协议常量、指令 ID、版本与地标枚�
 | `protocol` | `.../protocol` | 纯协议层：`jt808`（`FrameReader` 粘包切帧、反转义、异或校验、消息头与 `EncodePackets` 自动分包）、`model`（41 个消息体 `Parse`/`Encode`/`ReplyBody` 与 `BaseHandle`）、`jt1078`（RTP 音视频帧解析）、`utils`（BCD 与编解码工具） |
 | `service` | `.../service` | JT808 TCP 服务端核心：`GoJT808` 入口、单协程无锁 `sessionManager`、每连接 `reader`/`write` 双协程、分包重组与 `0x8003` 补传、同步阻塞式 `SendActiveMessage` 主动下发 |
 | `terminal` | `.../terminal` | 终端侧联调与仿真工具：构造 2011 / 2013 / 2019 合法帧与分包（覆盖全部 41 个默认协议）、生成预期应答 `ExpectedReply` 与人类可读的 `ProtocolDetails` |
-| `adapter` | `.../adapter` | 一真多仿多平台适配代理：真实设备接入后向多个后端 808 扇出模拟连接；`Leader` 读写全通，`Follower` 读通写受全局与节点白名单控制；支持断线按 `TimeoutRetry` 自动重连 |
+| `adapter` | `.../adapter` | 一真多仿多平台适配代理：基于树形 `context` 管理真实设备与多后端连接，异步并发建连、上行同步非阻塞扇出隔离慢节点；`Leader` 读写全通，`Follower` 读通写受全局与节点白名单控制；单后端独占全生命周期并按 `TimeoutRetry` 退避重连，支持 `RunContext` 优雅停机 |
 | `attachment` | `.../attachment` | 独立主动安全附件 TCP 服务：单连接无共享状态驱动 `0x1210 -> 0x1211 -> 文件流(0x30316364) -> 0x1212/0x9212 补传 -> 落盘` 全周期，默认内置路径穿越校验 `safeSavePath` |
 | `gb28181` | `.../gb28181` | GB28181 设备侧 SIP 客户端与流转换器：负责注册保活、目录查询与 `Play` 点播信令，并将 JT1078 码流转为 PS/RTP（支持 `JT1078ToPS` / `JT1078ToPSFilterPacket` / `RelayPS`） |
 | `example` | 独立示例工程 | 生产落地参考：含 `quick_start`、`web`（完整后台，模块名 `web`）、`jt1078`、`jt808_to_gb28181`、`adapter`、`attachment`、`distributed_cluster`（MQ 广播集群）、`simulator` 等 |

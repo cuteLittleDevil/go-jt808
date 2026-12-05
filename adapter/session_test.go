@@ -2,10 +2,11 @@ package adapter
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net"
-	"sync"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,248 +19,332 @@ type errReadConn struct {
 
 func (e *errReadConn) Read([]byte) (int, error) { return 0, e.err }
 
-func TestBackendClient_BranchesAndDownlinkSafety(t *testing.T) {
-	// 1. 粘包连续下发零串包 + 粘包多帧拆包路径 + 坏帧断开并回调 onDead
-	clientEnd, serverEnd := net.Pipe()
-	defer func() {
-		_ = clientEnd.Close()
-		_ = serverEnd.Close()
+type trackedConn struct {
+	net.Conn
+	onClose func()
+	closed  atomic.Bool
+}
+
+func (c *trackedConn) Close() error {
+	if c.closed.CompareAndSwap(false, true) && c.onClose != nil {
+		c.onClose()
+	}
+	return c.Conn.Close()
+}
+
+func pumpConnToChan(c net.Conn, out chan<- []byte) {
+	go func() {
+		defer func() { _ = c.Close() }()
+		buf := make([]byte, 2048)
+		for {
+			n, err := c.Read(buf)
+			if n > 0 {
+				out <- bytes.Clone(buf[:n])
+			}
+			if err != nil {
+				return
+			}
+		}
 	}()
+}
+
+func TestBackend_DownlinkUnpackAndOverflow(t *testing.T) {
+	// 1. 粘包连续下发零串包 + 多帧拆包 + 坏帧退出
+	c1, s1 := net.Pipe()
+	defer func() { _ = c1.Close(); _ = s1.Close() }()
 
 	replies := make(chan []byte, 8)
-	var deadCalled atomic.Int32
 	readDone := make(chan struct{})
-	bc := &backendClient{
-		terminal:    Terminal{Mode: Leader, TargetAddr: "pipe"},
-		opts:        newOptions(nil),
-		sessionStop: make(chan struct{}),
-		onReply:     func(data []byte) { replies <- data },
-		onDead:      func() { deadCalled.Add(1) },
-		conn:        clientEnd,
-		writeQueue:  make(chan []byte, 1),
-		stopCh:      make(chan struct{}),
-	}
+	b := newBackend(resolvedTerminal{mode: Leader, targetAddr: "pipe"}, nil,
+		func(_ context.Context, data []byte) { replies <- data }, nil)
 	go func() {
 		defer close(readDone)
-		bc.readLoop()
+		b.readLoop(context.Background(), c1)
 	}()
 
-	if _, err := serverEnd.Write(testDownlink8001); err != nil {
+	if _, err := s1.Write(testDownlink8001); err != nil {
 		t.Fatal(err)
 	}
 	combo := append(append(bytes.Clone(testDownlink8001), testDownlink9205...), testBadFrame...)
-	if _, err := serverEnd.Write(combo); err != nil {
+	if _, err := s1.Write(combo); err != nil {
 		t.Fatal(err)
 	}
 	waitSignal(t, readDone, "readLoop exit on bad frame")
-	if deadCalled.Load() != 1 || len(replies) != 3 {
-		t.Fatalf("deadCalled=%d replies=%d, want 1 and 3", deadCalled.Load(), len(replies))
+	if len(replies) != 3 {
+		t.Fatalf("replies=%d, want 3", len(replies))
 	}
 
-	// 2. 粘包缓冲区达到 MaxFrameBufferSize 断开连接
-	ovClient, ovServer := net.Pipe()
-	defer ovServer.Close()
+	// 2. 粘包缓冲区溢出断开
+	ovCli, ovSrv := net.Pipe()
+	defer func() { _ = ovCli.Close(); _ = ovSrv.Close() }()
 	ovDone := make(chan struct{})
-	bcOverflow := &backendClient{
-		terminal:    Terminal{Mode: Leader, TargetAddr: "pipe-overflow"},
-		opts:        newOptions([]Option{WithMaxFrameBufferSize(32)}),
-		sessionStop: make(chan struct{}),
-		onReply:     func([]byte) {},
-		conn:        ovClient,
-		writeQueue:  make(chan []byte, 1),
-		stopCh:      make(chan struct{}),
-	}
+	bOverflow := newBackend(resolvedTerminal{mode: Leader, targetAddr: "pipe-overflow"},
+		newOptions([]Option{WithMaxFrameBufferSize(32)}), func(context.Context, []byte) {}, nil)
 	go func() {
 		defer close(ovDone)
-		bcOverflow.readLoop()
+		bOverflow.readLoop(context.Background(), ovCli)
 	}()
-	_, _ = ovServer.Write(append([]byte{0x7e}, bytes.Repeat([]byte{0x01}, 32)...))
+	_, _ = ovSrv.Write(append([]byte{0x7e}, bytes.Repeat([]byte{0x01}, 32)...))
 	waitSignal(t, ovDone, "readLoop exit on buffer overflow")
 
-	// 3. enqueueUplink 在队列满且 stopCh / sessionStop 关闭时返回 false；run 写失败触发退出
-	wClient, wServer := net.Pipe()
-	_ = wServer.Close()
-	sessStop := make(chan struct{})
-	bcWriteErr := &backendClient{
-		terminal:    Terminal{Mode: Leader, TargetAddr: "pipe-write-err"},
-		opts:        newOptions(nil),
-		sessionStop: sessStop,
-		conn:        wClient,
-		writeQueue:  make(chan []byte, 1),
-		stopCh:      make(chan struct{}),
+	// 3. writeLoop 写失败时 serveConn 立刻关闭并唤醒 readLoop 退出
+	wCli, wSrv := net.Pipe()
+	_ = wSrv.Close()
+	bWriteErr := newBackend(resolvedTerminal{mode: Leader, targetAddr: "pipe-write-err"},
+		newOptions([]Option{WithWriteTimeout(50 * time.Millisecond)}), nil, nil)
+	if !bWriteErr.enqueueUplink(testUplinkHeartbeat) {
+		t.Fatal("expected enqueueUplink true")
 	}
-	if !bcWriteErr.enqueueUplink([]byte{0x7e, 0x01, 0x7e}) {
-		t.Fatal("expected enqueueUplink true before stop")
-	}
-	bcWriteErr.run()
+	bWriteErr.serveConn(context.Background(), wCli)
+}
 
-	bcWriteErr.writeQueue <- []byte{1}
-	if bcWriteErr.enqueueUplink([]byte{2}) {
-		t.Fatal("expected false when stopCh closed")
-	}
+func TestBackend_BackoffPreventsReconnectStorm(t *testing.T) {
+	var dials atomic.Int32
+	b := newBackend(resolvedTerminal{mode: Leader, targetAddr: "instant-drop"},
+		newOptions([]Option{WithTimeoutRetry(70 * time.Millisecond)}), nil,
+		func(_ context.Context, _, _ string) (net.Conn, error) {
+			n := dials.Add(1)
+			c1, c2 := net.Pipe()
+			go func() {
+				if n%2 == 1 {
+					_, _ = c2.Write(testBadFrame)
+				}
+				_ = c2.Close()
+			}()
+			return c1, nil
+		})
 
-	bcSessClosed := &backendClient{
-		sessionStop: sessStop,
-		writeQueue:  make(chan []byte, 1),
-		stopCh:      make(chan struct{}),
-	}
-	bcSessClosed.writeQueue <- []byte{1}
-	close(sessStop)
-	if bcSessClosed.enqueueUplink([]byte{2}) {
-		t.Fatal("expected false when sessionStop closed")
-	}
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Millisecond)
+	defer cancel()
+	b.run(ctx)
 
-	// 4. newBackendClient(opts=nil) 独立 payload 不被源切片修改污染
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	var got []byte
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		c, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		defer c.Close()
-		got, _ = io.ReadAll(c)
-	}()
-	realBC, err := newBackendClient(Terminal{Mode: Leader, TargetAddr: ln.Addr().String()}, nil, make(chan struct{}), func([]byte) {}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	src := []byte{0x7e, 0x01, 0x02, 0x7e}
-	payload := bytes.Clone(src)
-	realBC.enqueueUplink(payload)
-	src[1] = 0xff
-	time.Sleep(30 * time.Millisecond)
-	realBC.stop()
-	wg.Wait()
-	if !bytes.Equal(got, []byte{0x7e, 0x01, 0x02, 0x7e}) {
-		t.Fatalf("backend got %x", got)
+	if got := dials.Load(); got < 2 || got > 4 {
+		t.Fatalf("unexpected dial count under 70ms backoff in 180ms: got=%d (want 2..4)", got)
 	}
 }
 
-func TestSession_EdgeBranchesAndReconnect(t *testing.T) {
-	// 1. opts=nil 默认兜底 + 单飞重连 + TargetAddr 字符串 key 约束 + Timer 在 stop 后立即退出
-	devA, devB := net.Pipe()
+func TestBackend_SingleActiveConnAndDialCancel(t *testing.T) {
+	// 1. 单后端任意时刻最多 1 条活跃连接，取消后全部归零
+	var active, maxActive, totalDials atomic.Int32
+	b := newBackend(resolvedTerminal{mode: Leader, targetAddr: "single-conn"},
+		newOptions([]Option{WithTimeoutRetry(15 * time.Millisecond)}), nil,
+		func(_ context.Context, _, _ string) (net.Conn, error) {
+			if totalDials.Add(1) == 1 {
+				return nil, errors.New("initial dial fail")
+			}
+			cur := active.Add(1)
+			for prev := maxActive.Load(); cur > prev && !maxActive.CompareAndSwap(prev, cur); prev = maxActive.Load() {
+			}
+			c1, c2 := net.Pipe()
+			go func() {
+				time.Sleep(5 * time.Millisecond)
+				_ = c2.Close()
+			}()
+			return &trackedConn{Conn: c1, onClose: func() { active.Add(-1) }}, nil
+		})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	b.run(ctx)
+
+	if maxActive.Load() > 1 || active.Load() != 0 {
+		t.Fatalf("maxActive=%d active=%d, want <=1 and 0", maxActive.Load(), active.Load())
+	}
+
+	// 2. 在途 DialContext 被 ctx 取消毫秒级中断
+	dialStarted := make(chan struct{})
+	bSlow := newBackend(resolvedTerminal{mode: Leader, targetAddr: "slow-dial"},
+		newOptions([]Option{WithDialTimeout(10 * time.Second)}), nil,
+		func(ctx context.Context, _, _ string) (net.Conn, error) {
+			close(dialStarted)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+	dialCtx, dialCancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		bSlow.run(dialCtx)
+	}()
+	waitSignal(t, dialStarted, "slow dial start")
+	start := time.Now()
+	dialCancel()
+	waitSignal(t, done, "slow dial canceled")
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("dial cancel took too long: %v", elapsed)
+	}
+}
+
+func TestSession_SlowBackendIsolationAndFirstPacketBuffered(t *testing.T) {
+	devCli, devSrv := net.Pipe()
+	defer func() { _ = devCli.Close(); _ = devSrv.Close() }()
+
+	leaderUplink := make(chan []byte, 64)
+	leaderReady := make(chan struct{})
+	var leaderPeer atomic.Pointer[net.Conn]
+	var slowHold []net.Conn
 	defer func() {
-		_ = devA.Close()
-		_ = devB.Close()
+		for _, c := range slowHold {
+			_ = c.Close()
+		}
 	}()
 
-	_ = newSession(devA, nil, nil)
+	opts := newOptions([]Option{
+		WithDialTimeout(5 * time.Second),
+		WithTimeoutRetry(30 * time.Millisecond),
+		WithWriteTimeout(2 * time.Second),
+	})
+	terminals := prepareTerminals([]Terminal{
+		{Mode: Leader, TargetAddr: "leader"},
+		{Mode: Follower, TargetAddr: "blackhole-follower"},
+		{Mode: Follower, TargetAddr: "slow-follower"},
+	}, opts.AllowCommand)
 
-	term := Terminal{Mode: Leader, TargetAddr: "127.0.0.1:1"}
-	s := newSession(devA, newOptions([]Option{WithTimeoutRetry(time.Hour)}), []Terminal{term})
-	s.putBackend(term, nil)
-
-	var wg sync.WaitGroup
-	for i := 0; i < 32; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			s.startReconnect(term)
-		}()
-	}
-	wg.Wait()
-
-	entries := 0
-	s.backends.Range(func(key, value any) bool {
-		entries++
-		if key.(string) != term.TargetAddr || value.(*backend).client != nil {
-			t.Fatalf("unexpected backend entry %v -> %+v", key, value)
+	dial := func(ctx context.Context, _, addr string) (net.Conn, error) {
+		switch addr {
+		case "blackhole-follower":
+			<-ctx.Done()
+			return nil, ctx.Err()
+		case "slow-follower":
+			c1, c2 := net.Pipe()
+			slowHold = append(slowHold, c2)
+			return c1, nil
+		case "leader":
+			time.Sleep(25 * time.Millisecond)
+			c1, c2 := net.Pipe()
+			var p net.Conn = c2
+			leaderPeer.Store(&p)
+			close(leaderReady)
+			pumpConnToChan(c2, leaderUplink)
+			return c1, nil
+		default:
+			return nil, errors.New("unknown addr")
 		}
-		return true
-	})
-	reconnCount := 0
-	s.reconnecting.Range(func(_, _ any) bool {
-		reconnCount++
-		return true
-	})
-	if entries != 1 || reconnCount != 1 {
-		t.Fatalf("entries=%d reconnCount=%d, want 1 and 1", entries, reconnCount)
 	}
-	s.stop()
 
-	// session 已 stop 后的各安全早退分支：run / startReconnect / reconnectBackend / enqueueReply(队列满)
-	s.run()
-	s.startReconnect(term)
-	s.reconnectBackend(term)
-	for len(s.replyQueue) < cap(s.replyQueue) {
-		s.replyQueue <- []byte{1}
+	sess := newSession(devSrv, opts, terminals)
+	for _, b := range sess.backends {
+		b.dial = dial
 	}
-	s.enqueueReply([]byte{2})
+	sessDone := make(chan struct{})
+	go func() {
+		defer close(sessDone)
+		sess.run(context.Background())
+	}()
 
-	// 2. s.run 首次 dialBackend 失败分支 + readLoop 扇出遇到已失效 client 分支 + 非预期读错误分支
-	upClient, upServer := net.Pipe()
-	defer upClient.Close()
-	sFail := newSession(upServer, newOptions([]Option{
-		WithDialTimeout(30 * time.Millisecond),
-		WithTimeoutRetry(time.Hour),
-	}), []Terminal{{Mode: Leader, TargetAddr: "127.0.0.1:99999"}})
-	sFail.run()
-
-	deadTerm := Terminal{Mode: Follower, TargetAddr: "dead-backend"}
-	deadBC := &backendClient{
-		terminal:    deadTerm,
-		sessionStop: sFail.stopCh,
-		writeQueue:  make(chan []byte, 1),
-		stopCh:      make(chan struct{}),
+	// 首包暂存不丢 + 突发 20 包越过 slow-follower 队列上限不阻塞 Leader
+	if _, err := devCli.Write(testUplinkHeartbeat); err != nil {
+		t.Fatalf("write first uplink: %v", err)
 	}
-	deadBC.writeQueue <- []byte{1}
-	close(deadBC.stopCh)
-	sFail.putBackend(deadTerm, deadBC)
+	waitSignal(t, leaderReady, "leader dialed")
+	if got := waitBytes(t, leaderUplink); !bytes.Equal(got, testUplinkHeartbeat) {
+		t.Fatalf("leader missed first buffered packet: %x", got)
+	}
+	for i := 0; i < 20; i++ {
+		if _, err := devCli.Write(testUplinkHeartbeat); err != nil {
+			t.Fatalf("burst write %d: %v", i, err)
+		}
+		if got := waitBytes(t, leaderUplink); !bytes.Equal(got, testUplinkHeartbeat) {
+			t.Fatalf("leader burst %d got %x", i, got)
+		}
+	}
 
-	_, _ = upClient.Write(testUplinkHeartbeat)
-	time.Sleep(30 * time.Millisecond)
-	sFail.stop()
+	if p := leaderPeer.Load(); p != nil {
+		if _, err := (*p).Write(testDownlink8001); err != nil {
+			t.Fatalf("leader write downlink: %v", err)
+		}
+	}
+	gotDown := make([]byte, len(testDownlink8001))
+	_ = devCli.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := io.ReadFull(devCli, gotDown); err != nil || !bytes.Equal(gotDown, testDownlink8001) {
+		t.Fatalf("device downlink got %x, err=%v", gotDown, err)
+	}
 
+	_ = devCli.Close()
+	waitSignal(t, sessDone, "session exit cleanly")
+}
+
+func TestSession_ReconnectDrainsStaleQueueAndEdgeCases(t *testing.T) {
+	// 1. 断线重连前清空陈旧积压队列
+	var dialNum atomic.Int32
+	secondUplink := make(chan []byte, 8)
+	secondConnected := make(chan struct{})
+	firstClosed := make(chan struct{})
+
+	b := newBackend(resolvedTerminal{mode: Leader, targetAddr: "drain-test"},
+		newOptions([]Option{WithTimeoutRetry(25 * time.Millisecond)}), nil,
+		func(_ context.Context, _, _ string) (net.Conn, error) {
+			c1, c2 := net.Pipe()
+			if dialNum.Add(1) == 1 {
+				_ = c2.Close()
+				close(firstClosed)
+				return c1, nil
+			}
+			close(secondConnected)
+			pumpConnToChan(c2, secondUplink)
+			return c1, nil
+		})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.run(ctx)
+	}()
+
+	waitSignal(t, firstClosed, "first conn closed")
+	b.enqueueUplink([]byte{0xaa, 0xbb})
+	waitSignal(t, secondConnected, "second conn open")
+	b.enqueueUplink(testUplinkHeartbeat)
+	if got := waitBytes(t, secondUplink); !bytes.Equal(got, testUplinkHeartbeat) {
+		t.Fatalf("expected fresh uplink after rejoin, got %x", got)
+	}
+	cancel()
+	waitSignal(t, done, "drain backend exit")
+
+	// 2. 非预期读错误、IdleTimeout、writeLoop 写失败、replyQueue 满时 ctx 取消、工具函数边界
 	baseA, baseB := net.Pipe()
-	defer baseB.Close()
-	sReadErr := newSession(&errReadConn{Conn: baseA, err: errors.New("boom")}, nil, nil)
-	sReadErr.readLoop()
+	defer func() { _ = baseB.Close() }()
+	newSession(&errReadConn{Conn: baseA, err: errors.New("boom")}, nil, nil).run(context.Background())
 
-	// 3. IdleTimeout 空闲超时与 WriteLoop 写失败主动关闭会话
 	idleCli, idleSrv := net.Pipe()
-	defer idleCli.Close()
-	bcPipeA, bcPipeB := net.Pipe()
-	defer bcPipeB.Close()
-
-	sIdle := newSession(idleSrv, newOptions([]Option{
-		WithIdleTimeout(30 * time.Millisecond),
-	}), nil)
-	bcAlive := &backendClient{
-		terminal:    term,
-		sessionStop: sIdle.stopCh,
-		conn:        bcPipeA,
-		writeQueue:  make(chan []byte, 1),
-		stopCh:      make(chan struct{}),
-	}
-	sIdle.putBackend(term, bcAlive)
+	defer func() { _ = idleCli.Close() }()
 	idleDone := make(chan struct{})
 	go func() {
 		defer close(idleDone)
-		sIdle.readLoop()
+		newSession(idleSrv, newOptions([]Option{WithIdleTimeout(30 * time.Millisecond)}), nil).run(context.Background())
 	}()
-	go sIdle.writeLoop()
-	waitSignal(t, idleDone, "idle timeout close")
-	waitSignal(t, bcAlive.stopCh, "backend stopped after idle timeout")
+	waitSignal(t, idleDone, "idle timeout exit")
 
 	writeCli, writeSrv := net.Pipe()
 	_ = writeCli.Close()
-	sWrite := newSession(writeSrv, newOptions([]Option{
-		WithWriteTimeout(30 * time.Millisecond),
-	}), nil)
+	sWrite := newSession(writeSrv, newOptions([]Option{WithWriteTimeout(30 * time.Millisecond)}), nil)
+	writeCtx, writeCancel := context.WithCancel(context.Background())
+	defer writeCancel()
 	writeDone := make(chan struct{})
 	go func() {
 		defer close(writeDone)
-		sWrite.writeLoop()
+		sWrite.writeLoop(writeCtx, writeCancel)
 	}()
-	sWrite.enqueueReply(testDownlink8001)
-	waitSignal(t, writeDone, "write error close")
-	waitSignal(t, sWrite.stopCh, "session stopped after write error")
+	sWrite.enqueueReply(writeCtx, testDownlink8001)
+	waitSignal(t, writeDone, "write error exit")
+	waitSignal(t, writeCtx.Done(), "write error canceled ctx")
+
+	sFull := newSession(nil, nil, nil)
+	for len(sFull.replyQueue) < cap(sFull.replyQueue) {
+		sFull.replyQueue <- []byte{1}
+	}
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	sFull.enqueueReply(canceledCtx, []byte{2})
+
+	if remoteAddrString(nil) != "" {
+		t.Fatal("expected empty remote addr for nil conn")
+	}
+	if s := formatHexSnippet(bytes.Repeat([]byte{0xab}, maxLogHexBytes+10)); !strings.Contains(s, "...(len=") {
+		t.Fatalf("expected truncated hex snippet, got %s", s)
+	}
+	if sleepWithContext(canceledCtx, 0) {
+		t.Fatal("expected false for canceled ctx with zero duration")
+	}
 }

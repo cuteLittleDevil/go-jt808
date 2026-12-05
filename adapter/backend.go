@@ -2,7 +2,7 @@ package adapter
 
 import (
 	"bytes"
-	"fmt"
+	"context"
 	"log/slog"
 	"net"
 	"sync"
@@ -11,143 +11,164 @@ import (
 	"github.com/cuteLittleDevil/go-jt808/shared/consts"
 )
 
-// readBufSize 单次读取缓冲区大小（JT808 消息体最大 1023B，算上消息头、校验码、首尾 0x7e 及 0x7d 转义膨胀后上限约 2048B）。
-const readBufSize = 2048
+const (
+	// readBufSize 单次读取缓冲区大小（JT808-2019 理论最大单帧约 2090B，超长单帧由 FrameReader 拼接）.
+	readBufSize           = 2048
+	defaultWriteQueueSize = 10
+)
 
-// backend 是 session.backends 的 value。
-//
-// key 固定为 terminal.TargetAddr（string），初始化与重连必须一致。
-// 历史上曾用 *Terminal 作 key、重连用 string，sync.Map 按类型判等会导致孤儿条目。
-// Dial 失败时 client 为 nil，仍需要完整 Terminal 才能重连，故 value 不能只有 *backendClient。
+type dialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+
+// backend 独占管理单个后端 808 连接的拨号、读写、断连清理与退避重连.
 type backend struct {
-	terminal Terminal
-	// client 与后端 808 的连接；未连上时为 nil，由 reconnectBackend 重建。
-	client *backendClient
+	terminal   resolvedTerminal
+	opts       *Options
+	onReply    func(ctx context.Context, data []byte)
+	dial       dialFunc
+	writeQueue chan []byte
 }
 
-// backendClient 表示连向某一个后端 JT808 服务的 TCP 客户端。
-type backendClient struct {
-	terminal    Terminal
-	opts        *Options
-	sessionStop <-chan struct{}
-	// onReply 后端下行且允许回写时，交给 session 写回真实终端。
-	onReply func(data []byte)
-	// onDead 连接因读/写/拆包失败关闭时回调一次（session 停止时不再触发重连）。
-	onDead func()
-
-	conn       net.Conn
-	writeQueue chan []byte // 待发往后端的上行数据（由 session 扇出入队）
-	stopCh     chan struct{}
-	stopOnce   sync.Once
-}
-
-func newBackendClient(
-	terminal Terminal,
+func newBackend(
+	terminal resolvedTerminal,
 	opts *Options,
-	sessionStop <-chan struct{},
-	onReply func(data []byte),
-	onDead func(),
-) (*backendClient, error) {
+	onReply func(context.Context, []byte),
+	dial dialFunc,
+) *backend {
 	if opts == nil {
 		opts = newOptions(nil)
 	}
-	conn, err := net.DialTimeout("tcp", terminal.TargetAddr, opts.DialTimeout)
-	if err != nil {
-		return nil, err
+	if dial == nil {
+		dial = (&net.Dialer{Timeout: opts.DialTimeout}).DialContext
 	}
-	c := &backendClient{
-		terminal:    terminal,
-		opts:        opts,
-		sessionStop: sessionStop,
-		onReply:     onReply,
-		onDead:      onDead,
-		conn:        conn,
-		writeQueue:  make(chan []byte, 10),
-		stopCh:      make(chan struct{}),
+	return &backend{
+		terminal:   terminal,
+		opts:       opts,
+		onReply:    onReply,
+		dial:       dial,
+		writeQueue: make(chan []byte, defaultWriteQueueSize),
 	}
-	go c.run()
-	return c, nil
 }
 
-func (c *backendClient) run() {
-	go c.readLoop()
-	defer c.stop()
+func (b *backend) enqueueUplink(data []byte) bool {
+	select {
+	case b.writeQueue <- data:
+		return true
+	default:
+		slog.Warn("backend write queue full, drop uplink",
+			slog.String("addr", b.terminal.targetAddr),
+			slog.String("data", formatHexSnippet(data)))
+		return false
+	}
+}
+
+func (b *backend) drainWriteQueue() {
 	for {
 		select {
-		case <-c.sessionStop:
+		case <-b.writeQueue:
+		default:
 			return
-		case <-c.stopCh:
-			return
-		case data := <-c.writeQueue:
-			if c.opts != nil && c.opts.WriteTimeout > 0 {
-				_ = c.conn.SetWriteDeadline(time.Now().Add(c.opts.WriteTimeout))
+		}
+	}
+}
+
+func (b *backend) run(ctx context.Context) {
+	reconnecting := false
+	for ctx.Err() == nil {
+		if reconnecting {
+			b.drainWriteQueue()
+		}
+		dialAt := time.Now()
+		conn, err := b.dial(ctx, "tcp", b.terminal.targetAddr)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
 			}
-			if _, err := c.conn.Write(data); err != nil {
-				slog.Warn("write",
-					slog.String("data", fmt.Sprintf("%x", data)),
-					slog.Any("err", err))
-				// 写失败视为连接死亡，退出后 stop → onDead 触发重连
+			slog.Warn("dial backend error", slog.String("addr", b.terminal.targetAddr),
+				slog.Bool("reconnecting", reconnecting), slog.Any("err", err))
+			reconnecting = true
+			if !sleepWithContext(ctx, b.opts.TimeoutRetry) {
+				return
+			}
+			continue
+		}
+		if reconnecting {
+			slog.Info("rejoin", slog.String("addr", b.terminal.targetAddr))
+		}
+		reconnecting = true
+		b.serveConn(ctx, conn)
+		if ctx.Err() != nil {
+			return
+		}
+		if wait := b.opts.TimeoutRetry - time.Since(dialAt); wait > 0 && !sleepWithContext(ctx, wait) {
+			return
+		}
+	}
+}
+
+func (b *backend) serveConn(sessionCtx context.Context, conn net.Conn) {
+	connCtx, cancel := context.WithCancel(sessionCtx)
+	defer cancel()
+	defer closeOnDone(connCtx, conn)()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer cancel()
+		b.readLoop(connCtx, conn)
+	}()
+
+	b.writeLoop(connCtx, conn)
+	cancel()
+	wg.Wait()
+}
+
+func (b *backend) writeLoop(ctx context.Context, conn net.Conn) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case data := <-b.writeQueue:
+			if b.opts.WriteTimeout > 0 {
+				_ = conn.SetWriteDeadline(time.Now().Add(b.opts.WriteTimeout))
+			}
+			if _, err := conn.Write(data); err != nil {
+				if ctx.Err() == nil {
+					slog.Warn("write backend fail", slog.String("addr", b.terminal.targetAddr),
+						slog.String("data", formatHexSnippet(data)), slog.Any("err", err))
+				}
 				return
 			}
 		}
 	}
 }
 
-// enqueueUplink 将待发往后端的上行数据入队。
-//
-// 此处不拷贝 data。调用方必须保证 data 在异步 Write 完成前不被覆盖
-// （session.readLoop 在扇出前已 copy 出独立 payload）。
-// 返回 false 表示本客户端或 session 已停止，调用方应摘除并重连。
-func (c *backendClient) enqueueUplink(data []byte) bool {
-	select {
-	case <-c.stopCh:
-		return false
-	case <-c.sessionStop:
-		return false
-	case c.writeQueue <- data:
-		return true
-	}
-}
-
-func (c *backendClient) readLoop() {
+func (b *backend) readLoop(ctx context.Context, conn net.Conn) {
 	readBuf := make([]byte, readBufSize)
 	pack := newPackageParse()
 	defer func() {
-		c.stop()
 		clear(readBuf)
 		pack.clear()
 	}()
 
-	maxBufSize := defaultMaxFrameBufferSize
-	if c.opts != nil {
-		maxBufSize = c.opts.MaxFrameBufferSize
-	}
-
+	maxBufSize := b.opts.MaxFrameBufferSize
 	for {
-		n, err := c.conn.Read(readBuf)
+		n, err := conn.Read(readBuf)
 		if n > 0 {
 			msgs, unpackErr := pack.unpack(readBuf[:n])
 			for _, msg := range msgs {
-				command := consts.JT808CommandType(msg.JTMessage.Header.ID)
-				if c.terminal.allowReply(command) {
-					// 必须拷贝后再异步入队：msg.originalData 直接引用 readBuf 或粘包缓冲，
-					// 下一轮 Read 会覆盖尚未写回真实终端的数据。
-					c.onReply(bytes.Clone(msg.originalData))
+				if b.terminal.allowReply(consts.JT808CommandType(msg.JTMessage.Header.ID)) && b.onReply != nil {
+					b.onReply(ctx, bytes.Clone(msg.originalData))
 				}
 			}
 			if unpackErr != nil {
-				slog.Warn("unpack downlink data",
-					slog.String("addr", c.terminal.TargetAddr),
-					slog.String("effective data", fmt.Sprintf("%x", readBuf[:n])),
-					slog.Any("err", unpackErr))
+				slog.Warn("unpack downlink data", slog.String("addr", b.terminal.targetAddr),
+					slog.String("effective data", formatHexSnippet(readBuf[:n])), slog.Any("err", unpackErr))
 				return
 			}
-			// 粘包缓冲区未组成完整帧的数据过多（如 7e... 迟迟未闭合或非 0x7e 开头）说明数据异常，断开连接防止内存无限增长
 			if pending := pack.frameReader.Pending(); maxBufSize > 0 && pending >= maxBufSize {
-				slog.Warn("frame buffer overflow",
-					slog.String("addr", c.terminal.TargetAddr),
-					slog.Int("pending", pending),
-					slog.Int("max", maxBufSize))
+				slog.Warn("frame buffer overflow", slog.String("addr", b.terminal.targetAddr),
+					slog.Int("pending", pending), slog.Int("max", maxBufSize))
 				return
 			}
 		}
@@ -155,20 +176,4 @@ func (c *backendClient) readLoop() {
 			return
 		}
 	}
-}
-
-func (c *backendClient) stop() {
-	c.stopOnce.Do(func() {
-		close(c.stopCh)
-		_ = c.conn.Close()
-		// session 整体退出时不再回调，避免对已关闭 session 重连
-		select {
-		case <-c.sessionStop:
-			return
-		default:
-		}
-		if c.onDead != nil {
-			c.onDead()
-		}
-	})
 }
