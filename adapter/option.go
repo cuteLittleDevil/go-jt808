@@ -16,7 +16,7 @@ const (
 	defaultDialTimeout  = 10 * time.Second
 	defaultWriteTimeout = 10 * time.Second
 	defaultIdleTimeout  = 0
-	// defaultMaxFrameBufferSize 下行粘包缓冲区默认上限 单包读取缓冲2048的2倍仍未组成完整帧视为异常.
+	// defaultMaxFrameBufferSize 下行未闭合帧的默认上限。重连后的上行校验达到该值时丢掉未通过的字节.
 	defaultMaxFrameBufferSize = readBufSize * 2
 )
 
@@ -26,7 +26,7 @@ const (
 //	                   • WithIdleTimeout              • WithDialTimeout
 //	                   • WithWriteTimeout             • WithWriteTimeout
 //	                                                  • WithTimeoutRetry
-//	                                                  • WithMaxFrameBufferSize
+//	                                                  • WithMaxFrameBufferSize（下行粘包；重连后上行校验的未完成帧）
 type Options struct {
 	Addr               string
 	TimeoutRetry       time.Duration
@@ -133,8 +133,9 @@ func WithIdleTimeout(idleTimeout time.Duration) Option {
 	}}
 }
 
-// WithMaxFrameBufferSize [B段: 后端808 -> Adapter] 后端下行粘包缓冲区最大未闭合字节数，默认2048*2(<=0表示不限制).
-// 收到无法组成完整0x7e帧的异常流且暂存字节达到该值时，断开该后端TCP连接并按 TimeoutRetry 退避重连.
+// WithMaxFrameBufferSize 未闭合帧的字节上限，默认2048*2(<=0表示不限制).
+// 下行：后端数据达到该值仍未组成完整帧时，断开该后端并按 TimeoutRetry 重连.
+// 上行：重连后校验到第一帧通过为止，达到该值则丢掉还没通过的字节，不断开连接.
 func WithMaxFrameBufferSize(size int) Option {
 	return Option{F: func(o *Options) {
 		o.MaxFrameBufferSize = size

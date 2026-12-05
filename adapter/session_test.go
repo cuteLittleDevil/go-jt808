@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -30,6 +31,21 @@ func (c *trackedConn) Close() error {
 		c.onClose()
 	}
 	return c.Conn.Close()
+}
+
+type notifyReadConn struct {
+	net.Conn
+	once   sync.Once
+	onRead chan struct{}
+}
+
+func (c *notifyReadConn) Read(p []byte) (int, error) {
+	c.once.Do(func() {
+		if c.onRead != nil {
+			close(c.onRead)
+		}
+	})
+	return c.Conn.Read(p)
 }
 
 func pumpConnToChan(c net.Conn, out chan<- []byte) {
@@ -95,7 +111,7 @@ func TestBackend_DownlinkUnpackAndOverflow(t *testing.T) {
 	if !bWriteErr.enqueueUplink(testUplinkHeartbeat) {
 		t.Fatal("expected enqueueUplink true")
 	}
-	bWriteErr.serveConn(context.Background(), wCli)
+	bWriteErr.serveConn(context.Background(), wCli, false)
 }
 
 func TestBackend_BackoffPreventsReconnectStorm(t *testing.T) {
@@ -280,9 +296,8 @@ func TestSession_ReconnectDrainsStaleQueueAndEdgeCases(t *testing.T) {
 				close(firstClosed)
 				return c1, nil
 			}
-			close(secondConnected)
 			pumpConnToChan(c2, secondUplink)
-			return c1, nil
+			return &notifyReadConn{Conn: c1, onRead: secondConnected}, nil
 		})
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -347,4 +362,414 @@ func TestSession_ReconnectDrainsStaleQueueAndEdgeCases(t *testing.T) {
 	if sleepWithContext(canceledCtx, 0) {
 		t.Fatal("expected false for canceled ctx with zero duration")
 	}
+}
+
+func TestBackend_ReconnectChecksNewUplink(t *testing.T) {
+	var dialNum atomic.Int32
+	firstRaw := make(chan []byte, 4)
+	second := make(chan []byte, 4)
+	third := make(chan []byte, 4)
+	secondDial := make(chan struct{})
+	thirdDial := make(chan struct{})
+	var firstPeer atomic.Pointer[net.Conn]
+	var secondPeer atomic.Pointer[net.Conn]
+
+	b := newBackend(resolvedTerminal{mode: Leader, targetAddr: "check-reconnect"},
+		newOptions([]Option{WithTimeoutRetry(20 * time.Millisecond)}), nil,
+		func(_ context.Context, _, _ string) (net.Conn, error) {
+			c1, c2 := net.Pipe()
+			switch dialNum.Add(1) {
+			case 1:
+				var peer net.Conn = c2
+				firstPeer.Store(&peer)
+				pumpConnToChan(c2, firstRaw)
+			case 2:
+				var peer net.Conn = c2
+				secondPeer.Store(&peer)
+				pumpConnToChan(c2, second)
+				return &notifyReadConn{Conn: c1, onRead: secondDial}, nil
+			default:
+				pumpConnToChan(c2, third)
+				return &notifyReadConn{Conn: c1, onRead: thirdDial}, nil
+			}
+			return c1, nil
+		})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.run(ctx)
+	}()
+
+	if !b.enqueueUplink([]byte{0x11, 0x22}) {
+		t.Fatal("first conn rejected raw bytes")
+	}
+	if got := waitBytes(t, firstRaw); !bytes.Equal(got, []byte{0x11, 0x22}) {
+		t.Fatalf("first conn = %x", got)
+	}
+	peer := firstPeer.Load()
+	if peer == nil {
+		t.Fatal("missing first peer")
+	}
+	_ = (*peer).Close()
+	waitSignal(t, secondDial, "second dial")
+
+	if !waitEnqueue(t, b, testBadFrame) {
+		t.Fatal("second conn did not accept uplink")
+	}
+	expectNoUplink(t, second)
+	if !b.enqueueUplink(testUplinkHeartbeat[:8]) {
+		t.Fatal("frame head rejected")
+	}
+	expectNoUplink(t, second)
+	tail := append(append([]byte{}, testUplinkHeartbeat[8:]...), 0x01, 0x02)
+	if !b.enqueueUplink(tail) {
+		t.Fatal("frame tail rejected")
+	}
+	want := append(append([]byte{}, testUplinkHeartbeat...), 0x01, 0x02)
+	if got := waitBytes(t, second); !bytes.Equal(got, want) {
+		t.Fatalf("checked frame = %x", got)
+	}
+
+	if !b.enqueueUplink([]byte{0x03, 0x04}) {
+		t.Fatal("raw bytes rejected")
+	}
+	if got := waitBytes(t, second); !bytes.Equal(got, []byte{0x03, 0x04}) {
+		t.Fatalf("after pass = %x", got)
+	}
+
+	peer2 := secondPeer.Load()
+	if peer2 == nil {
+		t.Fatal("missing second peer")
+	}
+	_ = (*peer2).Close()
+	waitSignal(t, thirdDial, "third dial")
+	if !waitEnqueue(t, b, []byte{0x11, 0x22}) {
+		t.Fatal("third conn did not accept noise")
+	}
+	expectNoUplink(t, third)
+	if !b.enqueueUplink(testUplinkHeartbeat) {
+		t.Fatal("third frame rejected")
+	}
+	if got := waitBytes(t, third); !bytes.Equal(got, testUplinkHeartbeat) {
+		t.Fatalf("third = %x", got)
+	}
+
+	cancel()
+	waitSignal(t, done, "check backend exit")
+	if dialNum.Load() != 3 {
+		t.Fatalf("dials = %d, want 3", dialNum.Load())
+	}
+}
+
+func TestBackend_UplinkCheckDropsOverflowAndContinues(t *testing.T) {
+	var dials atomic.Int32
+	got := make(chan []byte, 2)
+	secondDial := make(chan struct{})
+	b := newBackend(resolvedTerminal{mode: Leader, targetAddr: "check-overflow"},
+		newOptions([]Option{
+			WithTimeoutRetry(15 * time.Millisecond),
+			WithMaxFrameBufferSize(16),
+		}), nil,
+		func(_ context.Context, _, _ string) (net.Conn, error) {
+			c1, c2 := net.Pipe()
+			if dials.Add(1) == 1 {
+				_ = c2.Close()
+				return c1, nil
+			}
+			pumpConnToChan(c2, got)
+			return &notifyReadConn{Conn: c1, onRead: secondDial}, nil
+		})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.run(ctx)
+	}()
+	waitSignal(t, secondDial, "second dial")
+
+	incomplete := append([]byte{0x7e}, bytes.Repeat([]byte{0x01}, 20)...)
+	if !waitEnqueue(t, b, incomplete) {
+		t.Fatal("overflow bytes rejected")
+	}
+	expectNoUplink(t, got)
+	if !b.enqueueUplink(testUplinkHeartbeat) {
+		t.Fatal("frame after overflow rejected")
+	}
+	if gotBytes := waitBytes(t, got); !bytes.Equal(gotBytes, testUplinkHeartbeat) {
+		t.Fatalf("after overflow = %x", gotBytes)
+	}
+	time.Sleep(40 * time.Millisecond)
+	if dials.Load() != 2 {
+		t.Fatalf("dials = %d, want 2", dials.Load())
+	}
+	cancel()
+	waitSignal(t, done, "overflow backend exit")
+}
+
+func waitEnqueue(t *testing.T, b *backend, data []byte) bool {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if b.enqueueUplink(data) {
+			return true
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return false
+}
+
+func expectNoUplink(t *testing.T, ch <-chan []byte) {
+	t.Helper()
+	select {
+	case got := <-ch:
+		t.Fatalf("unexpected uplink %x", got)
+	case <-time.After(40 * time.Millisecond):
+	}
+}
+
+func TestBackend_InitialDialFailReconnectChecksUplink(t *testing.T) {
+	var dials atomic.Int32
+	firstDialFailed := make(chan struct{})
+	secondReady := make(chan struct{})
+	got := make(chan []byte, 4)
+
+	b := newBackend(resolvedTerminal{mode: Leader, targetAddr: "initial-dial-fail"},
+		newOptions([]Option{WithTimeoutRetry(25 * time.Millisecond)}), nil,
+		func(_ context.Context, _, _ string) (net.Conn, error) {
+			if dials.Add(1) == 1 {
+				close(firstDialFailed)
+				return nil, errors.New("backend starting")
+			}
+			c1, c2 := net.Pipe()
+			pumpConnToChan(c2, got)
+			return &notifyReadConn{Conn: c1, onRead: secondReady}, nil
+		})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.run(ctx)
+	}()
+
+	waitSignal(t, firstDialFailed, "first dial fail")
+	b.enqueueUplink([]byte{0xaa, 0xbb})
+	waitSignal(t, secondReady, "second conn ready")
+
+	// 重连后先收到残包必须丢弃，直到首个合法帧通过才恢复原样转发
+	if !b.enqueueUplink(testBadFrame) {
+		t.Fatal("bad frame rejected")
+	}
+	expectNoUplink(t, got)
+	if !b.enqueueUplink(testUplinkHeartbeat) {
+		t.Fatal("valid frame rejected")
+	}
+	if data := waitBytes(t, got); !bytes.Equal(data, testUplinkHeartbeat) {
+		t.Fatalf("got %x, want %x", data, testUplinkHeartbeat)
+	}
+	if !b.enqueueUplink([]byte{0x09, 0x0a}) {
+		t.Fatal("raw bytes after valid frame rejected")
+	}
+	if data := waitBytes(t, got); !bytes.Equal(data, []byte{0x09, 0x0a}) {
+		t.Fatalf("got %x, want 090a", data)
+	}
+
+	cancel()
+	waitSignal(t, done, "initial dial fail backend exit")
+	if dials.Load() != 2 {
+		t.Fatalf("dials = %d, want 2", dials.Load())
+	}
+}
+
+func TestBackend_SlowDialDrainsInFlightQueue(t *testing.T) {
+	var dials atomic.Int32
+	secondDialStart := make(chan struct{})
+	allowSecondDial := make(chan struct{})
+	secondReady := make(chan struct{})
+	got := make(chan []byte, 4)
+
+	b := newBackend(resolvedTerminal{mode: Leader, targetAddr: "slow-redial"},
+		newOptions([]Option{WithTimeoutRetry(15 * time.Millisecond)}), nil,
+		func(_ context.Context, _, _ string) (net.Conn, error) {
+			c1, c2 := net.Pipe()
+			if dials.Add(1) == 1 {
+				_ = c2.Close()
+				return c1, nil
+			}
+			close(secondDialStart)
+			<-allowSecondDial
+			pumpConnToChan(c2, got)
+			return &notifyReadConn{Conn: c1, onRead: secondReady}, nil
+		})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.run(ctx)
+	}()
+
+	waitSignal(t, secondDialStart, "second dial start")
+	// 慢拨号期间写满队列（含旧合法帧和截断半帧），重连成功后必须全部丢弃
+	for i := 0; i < defaultWriteQueueSize; i++ {
+		if i == defaultWriteQueueSize-1 {
+			b.enqueueUplink(testUplinkHeartbeat[:6])
+		} else {
+			b.enqueueUplink(testUplinkHeartbeat)
+		}
+	}
+	b.enqueueUplink([]byte{0xde, 0xad}) // 队满触发丢包
+	close(allowSecondDial)
+
+	waitSignal(t, secondReady, "second conn ready")
+	expectNoUplink(t, got)
+
+	fresh := append(bytes.Clone(testUplinkHeartbeat), 0x55)
+	if !b.enqueueUplink(fresh) {
+		t.Fatal("fresh frame rejected")
+	}
+	if data := waitBytes(t, got); !bytes.Equal(data, fresh) {
+		t.Fatalf("got %x, want %x", data, fresh)
+	}
+
+	cancel()
+	waitSignal(t, done, "slow dial backend exit")
+}
+
+func TestBackend_UplinkCheckFrameBoundariesAndErrors(t *testing.T) {
+	// 1. 各种帧边界回溯：7e7e 相邻、前导坏帧+好帧同包、残缺帧头+好帧同包、单 0x7e 跨包、MaxFrameBufferSize=0 不限制
+	cases := []struct {
+		name   string
+		opts   []Option
+		chunks [][]byte
+		want   []byte
+	}{
+		{
+			name:   "tail-7e-adjacent-new-frame",
+			chunks: [][]byte{append([]byte{0x01, 0x02, 0x7e}, testUplinkHeartbeat...)},
+			want:   testUplinkHeartbeat,
+		},
+		{
+			name:   "bad-frame-then-valid-frame-same-chunk",
+			chunks: [][]byte{append(bytes.Clone(testBadFrame), testUplinkHeartbeat...)},
+			want:   testUplinkHeartbeat,
+		},
+		{
+			name:   "incomplete-header-then-valid-frame-same-chunk",
+			chunks: [][]byte{append([]byte{0x7e, 0x01, 0x02}, testUplinkHeartbeat...)},
+			want:   testUplinkHeartbeat,
+		},
+		{
+			name: "noise-ending-single-7e-across-chunks",
+			chunks: [][]byte{
+				append(bytes.Repeat([]byte{0xaa}, 64), 0x7e),
+				testUplinkHeartbeat[1:],
+			},
+			want: testUplinkHeartbeat,
+		},
+		{
+			name: "unlimited-buffer-keeps-long-pending",
+			opts: []Option{WithMaxFrameBufferSize(0)},
+			chunks: [][]byte{
+				append([]byte{0x7e}, bytes.Repeat([]byte{0x01}, 64)...),
+				append([]byte{0x7e}, testUplinkHeartbeat...),
+			},
+			want: testUplinkHeartbeat,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cli, srv := net.Pipe()
+			defer func() { _ = cli.Close(); _ = srv.Close() }()
+			got := make(chan []byte, 4)
+			pumpConnToChan(srv, got)
+
+			b := newBackend(resolvedTerminal{mode: Leader, targetAddr: tc.name}, newOptions(tc.opts), nil, nil)
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				b.serveConn(ctx, cli, true)
+			}()
+
+			for _, ch := range tc.chunks {
+				if !b.enqueueUplink(ch) {
+					t.Fatalf("enqueue chunk failed")
+				}
+			}
+			if data := waitBytes(t, got); !bytes.Equal(data, tc.want) {
+				t.Fatalf("got %x, want %x", data, tc.want)
+			}
+			cancel()
+			waitSignal(t, done, "serveConn exit")
+		})
+	}
+
+	// 2. 校验通过但 writeBackend 写失败：serveConn 立即退出
+	wCli, wSrv := net.Pipe()
+	_ = wSrv.Close()
+	bWriteFail := newBackend(resolvedTerminal{mode: Leader, targetAddr: "checked-write-fail"},
+		newOptions([]Option{WithWriteTimeout(50 * time.Millisecond)}), nil, nil)
+	if !bWriteFail.enqueueUplink(testUplinkHeartbeat) {
+		t.Fatal("enqueue heartbeat failed")
+	}
+	bWriteFail.serveConn(context.Background(), wCli, true)
+
+	// 3. 未等到合法帧即再次断开重连：旧 pending 不污染下一条连接
+	var dials atomic.Int32
+	secondReady := make(chan struct{})
+	thirdReady := make(chan struct{})
+	thirdGot := make(chan []byte, 4)
+	var secondPeer atomic.Pointer[net.Conn]
+
+	bDropPending := newBackend(resolvedTerminal{mode: Leader, targetAddr: "drop-pending-on-redial"},
+		newOptions([]Option{WithTimeoutRetry(15 * time.Millisecond)}), nil,
+		func(_ context.Context, _, _ string) (net.Conn, error) {
+			c1, c2 := net.Pipe()
+			switch dials.Add(1) {
+			case 1:
+				_ = c2.Close()
+				return c1, nil
+			case 2:
+				var p net.Conn = c2
+				secondPeer.Store(&p)
+				return &notifyReadConn{Conn: c1, onRead: secondReady}, nil
+			default:
+				pumpConnToChan(c2, thirdGot)
+				return &notifyReadConn{Conn: c1, onRead: thirdReady}, nil
+			}
+		})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		bDropPending.run(ctx)
+	}()
+
+	waitSignal(t, secondReady, "second ready")
+	// 写入半帧但未凑齐，随后断开第 2 条连接
+	bDropPending.enqueueUplink(testUplinkHeartbeat[:8])
+	time.Sleep(15 * time.Millisecond)
+	_ = (*secondPeer.Load()).Close()
+
+	waitSignal(t, thirdReady, "third ready")
+	// 仅发后半帧不应与第 2 条连接的旧 pending 拼成合法帧
+	bDropPending.enqueueUplink(testUplinkHeartbeat[8:])
+	expectNoUplink(t, thirdGot)
+	bDropPending.enqueueUplink(testUplinkHeartbeat)
+	if data := waitBytes(t, thirdGot); !bytes.Equal(data, testUplinkHeartbeat) {
+		t.Fatalf("third got %x, want %x", data, testUplinkHeartbeat)
+	}
+	cancel()
+	waitSignal(t, done, "drop pending backend exit")
 }

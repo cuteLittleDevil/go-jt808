@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cuteLittleDevil/go-jt808/protocol/jt808"
 	"github.com/cuteLittleDevil/go-jt808/shared/consts"
 )
 
@@ -15,6 +16,8 @@ const (
 	// readBufSize 单次读取缓冲区大小（JT808-2019 理论最大单帧约 2090B，超长单帧由 FrameReader 拼接）.
 	readBufSize           = 2048
 	defaultWriteQueueSize = 10
+	// minFrameBytes 一帧至少包含首尾两个 0x7e.
+	minFrameBytes = 2
 )
 
 type dialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -74,9 +77,6 @@ func (b *backend) drainWriteQueue() {
 func (b *backend) run(ctx context.Context) {
 	reconnecting := false
 	for ctx.Err() == nil {
-		if reconnecting {
-			b.drainWriteQueue()
-		}
 		dialAt := time.Now()
 		conn, err := b.dial(ctx, "tcp", b.terminal.targetAddr)
 		if err != nil {
@@ -92,10 +92,12 @@ func (b *backend) run(ctx context.Context) {
 			continue
 		}
 		if reconnecting {
+			// 断线与拨号期间的上行不再保留，重连后只校验新到的数据。
+			b.drainWriteQueue()
 			slog.Info("rejoin", slog.String("addr", b.terminal.targetAddr))
 		}
+		b.serveConn(ctx, conn, reconnecting)
 		reconnecting = true
-		b.serveConn(ctx, conn)
 		if ctx.Err() != nil {
 			return
 		}
@@ -105,7 +107,7 @@ func (b *backend) run(ctx context.Context) {
 	}
 }
 
-func (b *backend) serveConn(sessionCtx context.Context, conn net.Conn) {
+func (b *backend) serveConn(sessionCtx context.Context, conn net.Conn, uplinkCheck bool) {
 	connCtx, cancel := context.WithCancel(sessionCtx)
 	defer cancel()
 	defer closeOnDone(connCtx, conn)()
@@ -118,29 +120,92 @@ func (b *backend) serveConn(sessionCtx context.Context, conn net.Conn) {
 		b.readLoop(connCtx, conn)
 	}()
 
-	b.writeLoop(connCtx, conn)
+	b.writeLoop(connCtx, conn, uplinkCheck)
 	cancel()
 	wg.Wait()
 }
 
-func (b *backend) writeLoop(ctx context.Context, conn net.Conn) {
+func (b *backend) writeLoop(ctx context.Context, conn net.Conn, uplinkCheck bool) {
+	var pending []byte
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case data := <-b.writeQueue:
-			if b.opts.WriteTimeout > 0 {
-				_ = conn.SetWriteDeadline(time.Now().Add(b.opts.WriteTimeout))
-			}
-			if _, err := conn.Write(data); err != nil {
-				if ctx.Err() == nil {
-					slog.Warn("write backend fail", slog.String("addr", b.terminal.targetAddr),
-						slog.String("data", formatHexSnippet(data)), slog.Any("err", err))
+			if !uplinkCheck {
+				if !b.writeBackend(ctx, conn, data) {
+					return
 				}
+				continue
+			}
+			pending = append(pending, data...)
+			var matched, ok bool
+			pending, matched, ok = b.writeCheckedUplink(ctx, conn, pending)
+			if !ok {
 				return
+			}
+			if matched {
+				uplinkCheck = false
+				continue
+			}
+			if maxBufSize := b.opts.MaxFrameBufferSize; maxBufSize > 0 && len(pending) >= maxBufSize {
+				slog.Warn("uplink frame check overflow",
+					slog.String("addr", b.terminal.targetAddr),
+					slog.Int("pending", len(pending)), slog.Int("max", maxBufSize))
+				pending = nil
 			}
 		}
 	}
+}
+
+// writeCheckedUplink 在 buf 里找第一帧校验通过的位置。
+// 通过后从该帧起到 buf 末尾原样写出，返回 matched=true。
+// 没通过的前缀丢掉，还没凑齐的后缀留到下次。
+func (b *backend) writeCheckedUplink(ctx context.Context, conn net.Conn, buf []byte) ([]byte, bool, bool) {
+	originLen := len(buf)
+	for {
+		start := bytes.IndexByte(buf, jt808.FrameSign)
+		if start < 0 {
+			return nil, false, true
+		}
+		buf = buf[start:]
+		if len(buf) < minFrameBytes {
+			return retainPending(buf, originLen), false, true
+		}
+		end := bytes.IndexByte(buf[1:], jt808.FrameSign)
+		if end < 0 {
+			return retainPending(buf, originLen), false, true
+		}
+		n := end + minFrameBytes
+		if n > minFrameBytes && jt808.NewJTMessage().Decode(buf[:n]) == nil {
+			if !b.writeBackend(ctx, conn, buf) {
+				return nil, false, false
+			}
+			return nil, true, true
+		}
+		buf = buf[n-1:]
+	}
+}
+
+func retainPending(rest []byte, originLen int) []byte {
+	if len(rest) == originLen {
+		return rest
+	}
+	return bytes.Clone(rest)
+}
+
+func (b *backend) writeBackend(ctx context.Context, conn net.Conn, data []byte) bool {
+	if b.opts.WriteTimeout > 0 {
+		_ = conn.SetWriteDeadline(time.Now().Add(b.opts.WriteTimeout))
+	}
+	if _, err := conn.Write(data); err != nil {
+		if ctx.Err() == nil {
+			slog.Warn("write backend fail", slog.String("addr", b.terminal.targetAddr),
+				slog.String("data", formatHexSnippet(data)), slog.Any("err", err))
+		}
+		return false
+	}
+	return true
 }
 
 func (b *backend) readLoop(ctx context.Context, conn net.Conn) {
