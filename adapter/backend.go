@@ -3,6 +3,8 @@ package adapter
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"log/slog"
 	"net"
 	"sync"
@@ -72,12 +74,14 @@ func (b *backend) enqueueUplink(data []byte) bool {
 	}
 }
 
-func (b *backend) drainWriteQueue() {
+func (b *backend) drainWriteQueue() int {
+	drained := 0
 	for {
 		select {
 		case <-b.writeQueue:
+			drained++
 		default:
-			return
+			return drained
 		}
 	}
 }
@@ -101,9 +105,10 @@ func (b *backend) run(ctx context.Context) {
 		}
 		if reconnecting {
 			// 断线与拨号期间的上行不再保留，重连后只校验新到的数据。
-			b.drainWriteQueue()
+			drained := b.drainWriteQueue()
 			slog.Info("rejoin",
 				slog.String("addr", b.terminal.targetAddr),
+				slog.Int("drained", drained),
 				slog.Uint64("dropped", b.droppedUplink.Swap(0)))
 		}
 		b.serveConn(ctx, conn, reconnecting)
@@ -285,7 +290,20 @@ func (b *backend) readLoop(ctx context.Context, conn net.Conn) {
 			}
 		}
 		if err != nil {
+			b.logReadError(ctx, err)
 			return
 		}
+	}
+}
+
+func (b *backend) logReadError(ctx context.Context, err error) {
+	if ctx.Err() != nil {
+		return
+	}
+	switch {
+	case errors.Is(err, net.ErrClosed), errors.Is(err, io.EOF), errors.Is(err, io.ErrClosedPipe):
+		slog.Debug("backend close", slog.String("addr", b.terminal.targetAddr), slog.Any("err", err))
+	default:
+		slog.Warn("read backend fail", slog.String("addr", b.terminal.targetAddr), slog.Any("err", err))
 	}
 }

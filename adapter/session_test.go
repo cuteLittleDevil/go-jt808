@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/cuteLittleDevil/go-jt808/protocol"
 )
 
 type errReadConn struct {
@@ -878,8 +880,10 @@ func TestBackend_DropUplinkLogThrottleAndResetOnRejoin(t *testing.T) {
 	waitSignal(t, secondReady, "second conn ready")
 
 	rejoinLogs := logBuf.String()
-	if !strings.Contains(rejoinLogs, "msg=rejoin") || !strings.Contains(rejoinLogs, "dropped=5") {
-		t.Fatalf("expected rejoin log with dropped=5, got:\n%s", rejoinLogs)
+	if !strings.Contains(rejoinLogs, "msg=rejoin") ||
+		!strings.Contains(rejoinLogs, "drained=10") ||
+		!strings.Contains(rejoinLogs, "dropped=5") {
+		t.Fatalf("expected rejoin log with drained=10 and dropped=5, got:\n%s", rejoinLogs)
 	}
 	if got := bRejoin.droppedUplink.Load(); got != 0 {
 		t.Fatalf("dropped after rejoin = %d, want 0", got)
@@ -971,5 +975,97 @@ func TestBackend_UplinkCheckDropAndAlignLogs(t *testing.T) {
 	waitSignal(t, done2, "check clean log exit")
 	if cleanLogs := logBuf.String(); strings.Contains(cleanLogs, "uplink frame check") {
 		t.Fatalf("unexpected uplink frame check log on clean first frame:\n%s", cleanLogs)
+	}
+}
+
+func TestBackend_DownlinkInvalidLeadingByte(t *testing.T) {
+	// 1. 空输入无副作用
+	p := newPackageParse()
+	if msgs, err := p.unpack(nil); err != nil || len(msgs) != 0 {
+		t.Fatalf("unpack(nil) = (%d, %v), want (0, nil)", len(msgs), err)
+	}
+
+	// 2. 空缓冲收到非 0x7e 首字节：直接报 ErrUnqualifiedData，不等待缓冲区满
+	if msgs, err := p.unpack([]byte{0x01, 0x02}); !errors.Is(err, protocol.ErrUnqualifiedData) || len(msgs) != 0 {
+		t.Fatalf("leading non-7e unpack = (%d, %v), want (0, ErrUnqualifiedData)", len(msgs), err)
+	}
+
+	// 3. 合法帧后尾随非 0x7e 垃圾：先返回合法帧，同时报错断开
+	p2 := newPackageParse()
+	combo := append(bytes.Clone(testDownlink8001), 0x01, 0x02)
+	msgs, err := p2.unpack(combo)
+	if !errors.Is(err, protocol.ErrUnqualifiedData) || len(msgs) != 1 {
+		t.Fatalf("valid+trailing garbage = (%d, %v), want (1, ErrUnqualifiedData)", len(msgs), err)
+	}
+
+	// 4. 跨包拼齐合法帧后尾随非 0x7e 垃圾 vs 尾随合法半帧
+	p3 := newPackageParse()
+	if m, e := p3.unpack(testDownlink8001[:6]); e != nil || len(m) != 0 {
+		t.Fatalf("first half = (%d, %v), want (0, nil)", len(m), e)
+	}
+	secondPart := append(bytes.Clone(testDownlink8001[6:]), testDownlink9205[:5]...)
+	if m, e := p3.unpack(secondPart); e != nil || len(m) != 1 {
+		t.Fatalf("complete+valid half = (%d, %v), want (1, nil)", len(m), e)
+	}
+	thirdPart := append(bytes.Clone(testDownlink9205[5:]), 0xaa)
+	if m, e := p3.unpack(thirdPart); !errors.Is(e, protocol.ErrUnqualifiedData) || len(m) != 1 {
+		t.Fatalf("complete+trailing non-7e = (%d, %v), want (1, ErrUnqualifiedData)", len(m), e)
+	}
+
+	// 5. 端到端验证 readLoop 收到非 0x7e 首字节立即退出，不卡死等 MaxFrameBufferSize
+	cli, srv := net.Pipe()
+	defer func() { _ = cli.Close(); _ = srv.Close() }()
+	replies := make(chan []byte, 4)
+	done := make(chan struct{})
+	b := newBackend(resolvedTerminal{mode: Leader, targetAddr: "invalid-leading"},
+		newOptions([]Option{WithMaxFrameBufferSize(0)}),
+		func(_ context.Context, data []byte) { replies <- data }, nil)
+	go func() {
+		defer close(done)
+		b.readLoop(context.Background(), cli)
+	}()
+	if _, err := srv.Write(append(bytes.Clone(testDownlink8001), 0x01, 0x02)); err != nil {
+		t.Fatal(err)
+	}
+	waitSignal(t, done, "readLoop exit on trailing invalid leading byte")
+	if len(replies) != 1 {
+		t.Fatalf("replies = %d, want 1", len(replies))
+	}
+}
+
+func TestBackend_ReadErrorLogging(t *testing.T) {
+	var logBuf syncBuffer
+	origLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() {
+		slog.SetDefault(origLogger)
+	})
+
+	// 1. 对端正常关闭 (EOF) -> Debug 级 backend close
+	cli, srv := net.Pipe()
+	_ = srv.Close()
+	b := newBackend(resolvedTerminal{mode: Leader, targetAddr: "eof-backend"}, nil, nil, nil)
+	b.readLoop(context.Background(), cli)
+	_ = cli.Close()
+	if logs := logBuf.String(); !strings.Contains(logs, "level=DEBUG") || !strings.Contains(logs, "msg=\"backend close\"") {
+		t.Fatalf("expected debug backend close log, got:\n%s", logs)
+	}
+
+	// 2. 非预期网络错误 -> Warn 级 read backend fail
+	logBuf.Reset()
+	errA, errB := net.Pipe()
+	defer func() { _ = errA.Close(); _ = errB.Close() }()
+	b.readLoop(context.Background(), &errReadConn{Conn: errA, err: errors.New("connection reset by peer")})
+	if logs := logBuf.String(); !strings.Contains(logs, "level=WARN") || !strings.Contains(logs, "msg=\"read backend fail\"") {
+		t.Fatalf("expected warn read backend fail log, got:\n%s", logs)
+	}
+
+	// 3. ctx 已取消时不打读错误日志
+	logBuf.Reset()
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	b.readLoop(canceledCtx, &errReadConn{Conn: errA, err: errors.New("closed by cancel")})
+	if logs := logBuf.String(); logs != "" {
+		t.Fatalf("expected no log when ctx canceled, got:\n%s", logs)
 	}
 }

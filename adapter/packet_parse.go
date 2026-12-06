@@ -2,6 +2,8 @@ package adapter
 
 import (
 	"fmt"
+
+	"github.com/cuteLittleDevil/go-jt808/protocol"
 	"github.com/cuteLittleDevil/go-jt808/protocol/jt808"
 )
 
@@ -20,18 +22,35 @@ func (p *packageParse) clear() {
 }
 
 func (p *packageParse) unpack(data []byte) (msgs []*message, err error) {
-	if frame, ok := p.frameReader.FeedSingleComplete(data); ok {
-		return p.decodeFrame(frame, msgs)
+	if len(data) == 0 {
+		return nil, nil
+	}
+	prevPending := p.frameReader.Pending()
+	if prevPending == 0 {
+		if data[0] != jt808.FrameSign {
+			return nil, fmt.Errorf("%w [%x]", protocol.ErrUnqualifiedData, data)
+		}
+		if frame, ok := p.frameReader.FeedSingleComplete(data); ok {
+			return p.decodeFrame(frame, msgs)
+		}
 	}
 	p.frameReader.Append(data)
+	consumed := 0
 	for {
 		frame, ok := p.frameReader.PopFrame()
 		if !ok {
 			break
 		}
+		consumed += len(frame)
 		msgs, err = p.decodeFrame(frame, msgs)
 		if err != nil {
 			return msgs, err
+		}
+	}
+	if p.frameReader.Pending() > 0 && consumed > prevPending {
+		rem := data[consumed-prevPending:]
+		if rem[0] != jt808.FrameSign {
+			return msgs, fmt.Errorf("%w [%x]", protocol.ErrUnqualifiedData, rem)
 		}
 	}
 	return msgs, nil
