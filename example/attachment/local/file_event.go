@@ -2,11 +2,13 @@ package main
 
 import (
 	"fmt"
-	"github.com/cuteLittleDevil/go-jt808/attachment"
-	"github.com/cuteLittleDevil/go-jt808/protocol/model"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+
+	"github.com/cuteLittleDevil/go-jt808/attachment"
+	"github.com/cuteLittleDevil/go-jt808/protocol/model"
 )
 
 type meFileEvent struct {
@@ -73,10 +75,13 @@ func (f *meFileEvent) OnEvent(progress *attachment.PackageProgress) {
 	case attachment.ProgressStageSuccessQuit:
 		phone := progress.ExtensionFields.TerminalPhoneNo
 		str += fmt.Sprintf(" 文件传输成功 开始保存 保存数量[%d]\n", len(progress.Record))
-		_ = os.MkdirAll(phone, os.ModePerm)
 		for name, pack := range progress.Record {
-			savePath := fmt.Sprintf("./%s/%s", phone, name)
-			err := os.WriteFile(savePath, pack.StreamBody, os.ModePerm)
+			dir, savePath, err := safeSavePath(".", phone, name)
+			if err == nil {
+				if err = os.MkdirAll(dir, os.ModePerm); err == nil {
+					err = os.WriteFile(savePath, pack.StreamBody, os.ModePerm)
+				}
+			}
 			str += fmt.Sprintf("保存文件[%s] 文件大小[%d byte] 保存情况[%v]\n",
 				savePath, len(pack.StreamBody), err)
 		}
@@ -85,4 +90,23 @@ func (f *meFileEvent) OnEvent(progress *attachment.PackageProgress) {
 			extension.Debug.RemoteAddr, extension.Debug.NetErr, extension.Debug.HistoryData)
 	default:
 	}
+}
+
+func safeSavePath(root, phone, name string) (dir string, savePath string, err error) {
+	if !isSafePathSegment(phone) || !isSafePathSegment(name) {
+		return "", "", fmt.Errorf("unsafe save path: phone=%q name=%q", phone, name)
+	}
+	dir = filepath.Join(root, phone)
+	savePath = filepath.Join(dir, name)
+	return dir, savePath, nil
+}
+
+func isSafePathSegment(s string) bool {
+	if s == "" || s == "." || s == ".." {
+		return false
+	}
+	if strings.ContainsAny(s, "/\\\x00") {
+		return false
+	}
+	return filepath.Base(s) == s
 }

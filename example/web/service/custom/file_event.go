@@ -2,10 +2,12 @@ package custom
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
 	"github.com/cuteLittleDevil/go-jt808/attachment"
 	"github.com/cuteLittleDevil/go-jt808/protocol/model"
-	"os"
-	"strings"
 )
 
 type fileEvent struct {
@@ -77,10 +79,29 @@ func (f *fileEvent) OnEvent(progress *attachment.PackageProgress) {
 		str += fmt.Sprintf(" 文件传输成功 开始保存 保存数量[%d]\n", len(progress.Record))
 		_ = os.MkdirAll(f.dir, os.ModePerm)
 		for name, pack := range progress.Record {
-			savePath := fmt.Sprintf("./%s/%s", f.dir, name)
-			err := os.WriteFile(savePath, pack.StreamBody, os.ModePerm)
+			savePath, err := safeFilePath(f.dir, name)
+			if err == nil {
+				err = os.WriteFile(savePath, pack.StreamBody, os.ModePerm)
+			}
 			str += fmt.Sprintf("保存文件[%s] 文件大小[%d byte] 保存情况[%v]\n",
 				savePath, len(pack.StreamBody), err)
 		}
 	}
+}
+
+func safeFilePath(root, name string) (string, error) {
+	if !isSafePathSegment(name) {
+		return "", fmt.Errorf("unsafe save path: name=%q", name)
+	}
+	return filepath.Join(root, name), nil
+}
+
+func isSafePathSegment(s string) bool {
+	if s == "" || s == "." || s == ".." {
+		return false
+	}
+	if strings.ContainsAny(s, "/\\\x00") {
+		return false
+	}
+	return filepath.Base(s) == s
 }

@@ -9,6 +9,7 @@ import (
 	"gopkg.in/natefinch/lumberjack.v2"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/cuteLittleDevil/go-jt808/attachment"
@@ -99,8 +100,7 @@ func (h *FileUploadEventHandler) OnEvent(progress *attachment.PackageProgress) {
 		h.alarmID = h.getAlarmID(progress.ExtensionFields.RecentTerminalMessage)
 		event["alarmID"] = h.alarmID
 	case attachment.ProgressStageSuccessQuit:
-		saveDir := filepath.Join(h.dirPrefix, phoneNo)
-		event["files"] = h.handleFiles(saveDir, progress.Record)
+		event["files"] = h.handleFiles(h.dirPrefix, phoneNo, progress.Record)
 	default:
 	}
 
@@ -125,12 +125,7 @@ func (h *FileUploadEventHandler) getAlarmID(msg *jt808.JTMessage) string {
 	return t0x1210.AlarmID
 }
 
-func (h *FileUploadEventHandler) handleFiles(saveDir string, record map[string]*attachment.Package) any {
-	if err := os.MkdirAll(saveDir, os.ModePerm); err != nil {
-		slog.Error("mkdir failed",
-			slog.String("dir", saveDir),
-			slog.Any("err", err))
-	}
+func (h *FileUploadEventHandler) handleFiles(root, phone string, record map[string]*attachment.Package) any {
 	type FileSaveResult struct {
 		Name string `json:"name"`
 		Path string `json:"path"`
@@ -140,13 +135,18 @@ func (h *FileUploadEventHandler) handleFiles(saveDir string, record map[string]*
 
 	fileResults := make([]FileSaveResult, 0, len(record))
 	for fileName, pack := range record {
-		savePath := filepath.Join(saveDir, fileName)
+		dir, savePath, err := safeSavePath(root, phone, fileName)
 		result := FileSaveResult{
 			Name: fileName,
 			Path: savePath,
 			Size: pack.FileSize,
 		}
-		if err := os.WriteFile(savePath, pack.StreamBody, 0o644); err != nil {
+		if err == nil {
+			if err = os.MkdirAll(dir, os.ModePerm); err == nil {
+				err = os.WriteFile(savePath, pack.StreamBody, 0o644)
+			}
+		}
+		if err != nil {
 			result.Err = err.Error()
 			slog.Error("save file failed",
 				slog.String("path", savePath),
@@ -155,6 +155,25 @@ func (h *FileUploadEventHandler) handleFiles(saveDir string, record map[string]*
 		fileResults = append(fileResults, result)
 	}
 	return fileResults
+}
+
+func safeSavePath(root, phone, name string) (dir string, savePath string, err error) {
+	if !isSafePathSegment(phone) || !isSafePathSegment(name) {
+		return "", "", fmt.Errorf("unsafe save path: phone=%q name=%q", phone, name)
+	}
+	dir = filepath.Join(root, phone)
+	savePath = filepath.Join(dir, name)
+	return dir, savePath, nil
+}
+
+func isSafePathSegment(s string) bool {
+	if s == "" || s == "." || s == ".." {
+		return false
+	}
+	if strings.ContainsAny(s, "/\\\x00") {
+		return false
+	}
+	return filepath.Base(s) == s
 }
 
 func (h *FileUploadEventHandler) reportEvent(event map[string]any) {
