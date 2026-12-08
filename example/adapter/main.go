@@ -2,13 +2,14 @@ package main
 
 import (
 	"fmt"
+	"log/slog"
+	"os"
+	"time"
+
 	"github.com/cuteLittleDevil/go-jt808/adapter"
 	"github.com/cuteLittleDevil/go-jt808/protocol/model"
 	"github.com/cuteLittleDevil/go-jt808/service"
 	"github.com/cuteLittleDevil/go-jt808/shared/consts"
-	"log/slog"
-	"os"
-	"time"
 )
 
 func init() {
@@ -70,6 +71,7 @@ func main() {
 	adapterGroup := adapter.New(
 		adapter.WithHostPorts(address),
 		//adapter.WithAllowCommand(), // 传空可关闭全局默认放行列表，仅使用下方 Terminal.AllowCommands
+		adapter.WithIdleTimeout(30*time.Second),  // 真实设备连接adapter服务，多久不发数据后主动关闭
 		adapter.WithTimeoutRetry(10*time.Second), // 模拟连接断开后 多久重试一次
 		adapter.WithTerminals(
 			adapter.Terminal{
