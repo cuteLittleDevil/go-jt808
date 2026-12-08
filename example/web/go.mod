@@ -6,7 +6,7 @@ require (
 	github.com/cloudwego/hertz v0.10.6
 	github.com/cuteLittleDevil/go-jt808/attachment v0.5.0
 	github.com/cuteLittleDevil/go-jt808/protocol v1.18.2
-	github.com/cuteLittleDevil/go-jt808/service v1.15.0
+	github.com/cuteLittleDevil/go-jt808/service v1.16.0
 	github.com/cuteLittleDevil/go-jt808/shared v1.6.0
 	github.com/cuteLittleDevil/go-jt808/terminal v1.4.0
 	github.com/go-resty/resty/v2 v2.17.2

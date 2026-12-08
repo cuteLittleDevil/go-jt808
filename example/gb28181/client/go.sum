@@ -1,5 +1,7 @@
 github.com/cuteLittleDevil/go-jt808/gb28181 v0.5.2 h1:DUVGtY65gFNEP4X7dIhTYh4LtfOu736Or8vLH816nXA=
 github.com/cuteLittleDevil/go-jt808/gb28181 v0.5.2/go.mod h1:wAdzB61nXbclSwt5gxstRI3l3xZAThrry7G3VtkHByM=
+github.com/cuteLittleDevil/go-jt808/gb28181 v0.5.4 h1:r5Ga26OCB+oCFW0iVXLZGVSH+aA9aPBHD/lMByAgRyw=
+github.com/cuteLittleDevil/go-jt808/gb28181 v0.5.4/go.mod h1:wAdzB61nXbclSwt5gxstRI3l3xZAThrry7G3VtkHByM=
 github.com/cuteLittleDevil/go-jt808/protocol v1.18.2 h1:J0+CAB0Wp95AybSj0uiQ6qqO5tqCQIFKUQRR1L+uIS8=
 github.com/cuteLittleDevil/go-jt808/protocol v1.18.2/go.mod h1:5wF2o2JCjVVj/oAqkwvCzgu23UYMrnDO+PkhiS0/egs=
 github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=

@@ -4,6 +4,8 @@ github.com/cuteLittleDevil/go-jt808/protocol v1.18.2 h1:J0+CAB0Wp95AybSj0uiQ6qqO
 github.com/cuteLittleDevil/go-jt808/protocol v1.18.2/go.mod h1:5wF2o2JCjVVj/oAqkwvCzgu23UYMrnDO+PkhiS0/egs=
 github.com/cuteLittleDevil/go-jt808/service v1.15.0 h1:MoGVYMqcZx+0CP/VJ1Zebo6kdjhKDpmt96kriUWDKCs=
 github.com/cuteLittleDevil/go-jt808/service v1.15.0/go.mod h1:yac7S8aD9ZAQXK5vA00FzazUa/9Pdx/8H99cOG8eIvk=
+github.com/cuteLittleDevil/go-jt808/service v1.16.0 h1:PG5XI/+8D/mInWisYoGWtvy9ng9cE6AaPt1dewmHOrk=
+github.com/cuteLittleDevil/go-jt808/service v1.16.0/go.mod h1:yac7S8aD9ZAQXK5vA00FzazUa/9Pdx/8H99cOG8eIvk=
 github.com/cuteLittleDevil/go-jt808/shared v1.6.0 h1:aJ6a8f3AVS47p5Nja7+/kLRqhnRcv+j/7Jmd+SpnkQ4=
 github.com/cuteLittleDevil/go-jt808/shared v1.6.0/go.mod h1:BMWFmkDRLNjcXcuiPm/yphfWfZ6xNuTAJDkDDNhysOM=
 github.com/cuteLittleDevil/go-jt808/terminal v1.4.0 h1:FD9Dpbd6Hb/+dKxzk32KcVz6KksXMUhjdON7sqgZ6jw=
