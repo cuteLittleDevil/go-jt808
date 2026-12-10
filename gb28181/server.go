@@ -73,14 +73,20 @@ func (c *Client) invite(req *sip.Request, tx sip.ServerTransaction) {
 		_ = tx.Respond(sip.NewResponseFromRequest(req, sip.StatusBadRequest, err.Error(), nil))
 		return
 	}
+	if inviteInfo.CallId == "" {
+		_ = tx.Respond(sip.NewResponseFromRequest(req, sip.StatusBadRequest, "缺少Call-ID", nil))
+		return
+	}
 	if inviteInfo.SessionName != "Play" {
 		_ = tx.Respond(sip.NewResponseFromRequest(req, sip.StatusInternalServerError, "目前只支持点播", nil))
 		return
 	}
+	if !inviteInfo.TCP || inviteInfo.TCPActive {
+		_ = tx.Respond(sip.NewResponseFromRequest(req, sip.StatusNotAcceptableHere, "目前只支持TCP被动模式", nil))
+		return
+	}
 
-	defaultInfo := c.defaultInvite(inviteInfo)
-	c.manage.SubmitInvite(defaultInfo)
-
+	callID := inviteInfo.CallId
 	platformIP := c.PlatformInfo.IP
 	content := []string{
 		"v=0",
@@ -95,16 +101,20 @@ func (c *Client) invite(req *sip.Request, tx sip.ServerTransaction) {
 		"a=rtpmap:96 PS/90000",
 		fmt.Sprintf("y=%s", inviteInfo.SSRC),
 	}
+
+	defaultInfo := c.defaultInvite(inviteInfo)
+	c.manage.SubmitInvite(defaultInfo)
+
 	response := sip.NewResponseFromRequest(req, sip.StatusOK, "OK", nil)
 	contentType := sip.ContentTypeHeader("application/sdp")
 	response.AppendHeader(&contentType)
 	response.SetBody([]byte(strings.Join(content, "\r\n") + "\r\n"))
 	if err := tx.Respond(response); err != nil {
-		c.manage.SubmitBye(inviteInfo.CallId)
+		c.manage.SubmitBye(callID)
 		slog.Warn("invite respond fail",
 			slog.String("sim", c.Options.Sim),
 			slog.String("id", c.Options.DeviceInfo.ID),
-			slog.String("callID", inviteInfo.CallId),
+			slog.String("callID", callID),
 			slog.Any("err", err))
 	}
 }
