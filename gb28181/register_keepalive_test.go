@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/emiago/sipgo"
 	"github.com/emiago/sipgo/sip"
@@ -16,10 +19,12 @@ type stubClientTx struct {
 	done      chan struct{}
 }
 
-func newStubClientTx(res *sip.Response) *stubClientTx {
-	ch := make(chan *sip.Response, 1)
-	if res != nil {
-		ch <- res
+func newStubClientTx(responses ...*sip.Response) *stubClientTx {
+	ch := make(chan *sip.Response, len(responses)+1)
+	for _, res := range responses {
+		if res != nil {
+			ch <- res
+		}
 	}
 	return &stubClientTx{
 		responses: ch,
@@ -275,6 +280,96 @@ func TestClient_handleRegister(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestClient_getResponseSkipsProvisional(t *testing.T) {
+	c := newTestSIPClient(&stubSIPClient{})
+
+	// 1. 100 Trying 后跟 200 OK 应跳过 1xx 并返回 200 OK
+	tx := newStubClientTx(
+		sip.NewResponse(sip.StatusTrying, "Trying"),
+		sip.NewResponse(sip.StatusRinging, "Ringing"),
+		sip.NewResponse(sip.StatusOK, "OK"),
+	)
+	res, err := c.getResponse(context.Background(), tx)
+	if err != nil || res.StatusCode != sip.StatusOK {
+		t.Fatalf("getResponse() = (%v, %v), want 200 OK", res, err)
+	}
+
+	// 2. 100 Trying 后事务终止返回错误
+	txDone := newStubClientTx(sip.NewResponse(sip.StatusTrying, "Trying"))
+	close(txDone.done)
+	if _, err := c.getResponse(context.Background(), txDone); err == nil {
+		t.Fatal("expected error when tx is done after provisional response")
+	}
+
+	// 3. 响应通道关闭返回错误
+	txClosed := newStubClientTx()
+	close(txClosed.responses)
+	if _, err := c.getResponse(context.Background(), txClosed); err == nil {
+		t.Fatal("expected error when responses channel is closed")
+	}
+
+	// 4. context 取消返回 ctx.Err()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := c.getResponse(ctx, newStubClientTx()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("getResponse() err = %v, want context.Canceled", err)
+	}
+}
+
+func TestClient_RunKeepaliveReconnectAndUnregister(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		registerExps   []string
+		keepaliveCalls atomic.Int32
+	)
+	c := newTestSIPClient(&stubSIPClient{
+		txFn: func(_ context.Context, req *sip.Request) (sip.ClientTransaction, error) {
+			mu.Lock()
+			if exp := req.GetHeader("Expires"); exp != nil {
+				registerExps = append(registerExps, exp.Value())
+			}
+			mu.Unlock()
+			return newStubClientTx(
+				sip.NewResponse(sip.StatusTrying, "Trying"),
+				sip.NewResponse(sip.StatusOK, "OK"),
+			), nil
+		},
+		doFn: func(_ context.Context, _ *sip.Request) (*sip.Response, error) {
+			// 前 3 次心跳失败触发重新注册，之后成功
+			if keepaliveCalls.Add(1) <= 3 {
+				return nil, errors.New("timeout")
+			}
+			return sip.NewResponse(sip.StatusOK, "OK"), nil
+		},
+	})
+	c.Options.KeepAlive = 10 * time.Millisecond
+
+	go c.Run()
+
+	// 等待初始注册(1) + 3 次心跳失败触发的重注册(2) + 至少 1 次心跳成功
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(registerExps)
+		mu.Unlock()
+		if n >= 2 && keepaliveCalls.Load() >= 4 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	c.Stop()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(registerExps) < 3 {
+		t.Fatalf("registerExps = %v, want at least [3600, 3600, 0]", registerExps)
+	}
+	if registerExps[0] != "3600" || registerExps[len(registerExps)-1] != "0" {
+		t.Fatalf("registerExps = %v, want first=3600 last=0", registerExps)
 	}
 }
 

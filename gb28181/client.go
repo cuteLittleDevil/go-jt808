@@ -313,12 +313,20 @@ func (c *Client) nextSN() uint32 {
 }
 
 func (c *Client) getResponse(ctx context.Context, tx sip.ClientTransaction) (*sip.Response, error) {
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-tx.Done():
-		return nil, fmt.Errorf("事务已终止")
-	case res := <-tx.Responses():
-		return res, nil
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-tx.Done():
+			return nil, fmt.Errorf("事务已终止")
+		case res, ok := <-tx.Responses():
+			if !ok {
+				return nil, fmt.Errorf("事务响应通道已关闭")
+			}
+			if res == nil || res.IsProvisional() {
+				continue
+			}
+			return res, nil
+		}
 	}
 }
