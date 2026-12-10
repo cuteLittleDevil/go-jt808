@@ -3,14 +3,15 @@ package gb28181
 import (
 	"context"
 	"fmt"
-	"github.com/cuteLittleDevil/go-jt808/gb28181/command"
-	"github.com/cuteLittleDevil/go-jt808/gb28181/internal/stream"
-	"github.com/emiago/sipgo"
-	"github.com/emiago/sipgo/sip"
 	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/cuteLittleDevil/go-jt808/gb28181/command"
+	"github.com/cuteLittleDevil/go-jt808/gb28181/internal/stream"
+	"github.com/emiago/sipgo"
+	"github.com/emiago/sipgo/sip"
 )
 
 var initSIPOnce sync.Once
@@ -25,6 +26,7 @@ type sipClient interface {
 
 type Client struct {
 	Options
+	ua         *sipgo.UserAgent
 	client     sipClient
 	server     *sipgo.Server
 	stopOnce   sync.Once
@@ -85,33 +87,38 @@ func (c *Client) Init() error {
 		sip.UDPMTUSize = 15000
 	})
 	ua, err := sipgo.NewUA(
-		sipgo.WithUserAgent(fmt.Sprintf("jt808-sim:%s", c.Sim)),
+		sipgo.WithUserAgent(c.Options.UserAgent),
 	)
 	if err != nil {
 		return err
 	}
 
-	if client, err := sipgo.NewClient(ua); err != nil {
+	client, err := sipgo.NewClient(ua)
+	if err != nil {
+		_ = ua.Close()
 		return err
-	} else {
-		c.client = client
 	}
 
-	if server, err := sipgo.NewServer(ua); err != nil {
+	server, err := sipgo.NewServer(ua)
+	if err != nil {
+		_ = client.Close()
+		_ = ua.Close()
 		return err
-	} else {
-		c.server = server
-		c.server.OnMessage(c.message)
-		c.server.OnInvite(c.invite)
-		c.server.OnAck(c.ack)
-		c.server.OnBye(c.bye)
-		c.server.OnNoRoute(func(req *sip.Request, tx sip.ServerTransaction) {
-			err := tx.Respond(sip.NewResponseFromRequest(req, sip.StatusNotFound, "目前不支持的请求", nil))
-			slog.Warn("OnNoRoute",
-				slog.String("req", req.String()),
-				slog.Any("err", err))
-		})
 	}
+
+	c.ua = ua
+	c.client = client
+	c.server = server
+	c.server.OnMessage(c.message)
+	c.server.OnInvite(c.invite)
+	c.server.OnAck(c.ack)
+	c.server.OnBye(c.bye)
+	c.server.OnNoRoute(func(req *sip.Request, tx sip.ServerTransaction) {
+		err := tx.Respond(sip.NewResponseFromRequest(req, sip.StatusNotFound, "目前不支持的请求", nil))
+		slog.Warn("OnNoRoute",
+			slog.String("req", req.String()),
+			slog.Any("err", err))
+	})
 
 	c.recipient = sip.Uri{
 		User: c.Options.PlatformInfo.ID,
@@ -142,7 +149,7 @@ func (c *Client) Init() error {
 			Port: c.Options.DeviceInfo.Port,
 		},
 	}
-	customCallID := fmt.Sprintf("%d@%s", time.Now().Unix(), c.Options.Sim)
+	customCallID := fmt.Sprintf("%d-%s@%s", time.Now().UnixNano(), sip.GenerateTagN(8), c.Options.Sim)
 	c.callID = sip.CallIDHeader(customCallID)
 
 	c.manage = stream.NewManage(c.Options.OnInviteEventFunc, c.Options.ToGB28181erFunc)
@@ -247,6 +254,14 @@ func (c *Client) Stop() {
 		if c.server != nil {
 			if err := c.server.Close(); err != nil {
 				slog.Warn("server close fail",
+					slog.String("sim", c.Options.Sim),
+					slog.String("id", c.Options.DeviceInfo.ID),
+					slog.Any("err", err))
+			}
+		}
+		if c.ua != nil {
+			if err := c.ua.Close(); err != nil {
+				slog.Warn("ua close fail",
 					slog.String("sim", c.Options.Sim),
 					slog.String("id", c.Options.DeviceInfo.ID),
 					slog.Any("err", err))

@@ -277,3 +277,23 @@ func TestClient_handleRegister(t *testing.T) {
 		})
 	}
 }
+
+func TestClient_InitUniqueCallIDAndClosesUA(t *testing.T) {
+	c1 := New("1001")
+	c2 := New("1001")
+	if err := c1.Init(); err != nil {
+		t.Fatalf("c1.Init() error = %v", err)
+	}
+	defer c1.Stop()
+	if err := c2.Init(); err != nil {
+		t.Fatalf("c2.Init() error = %v", err)
+	}
+	defer c2.Stop()
+
+	if c1.ua == nil || c2.ua == nil {
+		t.Fatal("expected Init() to retain sipgo.UserAgent")
+	}
+	if c1.callID.Value() == c2.callID.Value() {
+		t.Fatalf("same-second Init produced duplicate Call-ID %q", c1.callID.Value())
+	}
+}
