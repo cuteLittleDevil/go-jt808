@@ -134,6 +134,11 @@ func TestParseXMLCharsetsAndError(t *testing.T) {
 		t.Fatalf("GBK ParseXML failed: ct=%+v err=%v", ct, err)
 	}
 
+	gb18030XML := utf82gbk18030([]byte(`<?xml version="1.0" encoding="GB18030"?><Query><CmdType>DeviceStatus</CmdType><SN>2</SN><DeviceID>34020000001320000310</DeviceID></Query>`))
+	if err := ParseXML(gb18030XML, &ct); err != nil || ct.CmdType != "DeviceStatus" {
+		t.Fatalf("GB18030 ParseXML failed: ct=%+v err=%v", ct, err)
+	}
+
 	utf8XML := []byte(`<?xml version="1.0" encoding="UTF-8"?><Query><CmdType>DeviceInfo</CmdType></Query>`)
 	if err := ParseXML(utf8XML, &ct); err != nil || ct.CmdType != "DeviceInfo" {
 		t.Fatalf("UTF-8 ParseXML failed: ct=%+v err=%v", ct, err)

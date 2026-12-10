@@ -26,7 +26,7 @@ func ParseXML[T XMLTypes](data []byte, v T) error {
 		switch strings.ToUpper(charset) {
 		case "GBK":
 			return transform.NewReader(input, simplifiedchinese.GBK.NewDecoder()), nil
-		case "GB2312":
+		case "GB2312", "GB18030":
 			return transform.NewReader(input, simplifiedchinese.GB18030.NewDecoder()), nil
 		default:
 			// 对于其他编码，直接使用原始输入（默认处理UTF-8）
