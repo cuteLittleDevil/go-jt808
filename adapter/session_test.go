@@ -195,6 +195,71 @@ func TestBackend_SingleActiveConnAndDialCancel(t *testing.T) {
 	}
 }
 
+func TestSession_UplinkFrameOverflow(t *testing.T) {
+	dev, conn := net.Pipe()
+	defer dev.Close()
+	defer conn.Close()
+	s := newSession(conn, nil, []resolvedTerminal{{mode: Leader}, {mode: Follower}})
+	fast, slow := s.backends[0], s.backends[1]
+	slow.writeQueue = make(chan []byte, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go s.readLoop(ctx, cancel)
+	write := func(data []byte) {
+		t.Helper()
+		if _, err := dev.Write(data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(b *backend, want []byte) {
+		t.Helper()
+		if got := waitBytes(t, b.writeQueue); !bytes.Equal(got, want) {
+			t.Fatalf("got %x, want %x", got, want)
+		}
+	}
+	first := []byte{0x7e, 0x7d, 0x02, 0x7e}
+	write(append(bytes.Clone(first), testUplinkHeartbeat[:5]...))
+	write(testUplinkHeartbeat[5:])
+	check(fast, first)
+	check(fast, testUplinkHeartbeat)
+	// 下一次 Read 开始前，上一帧已向所有后端投递完毕。
+	write(first[:1])
+	check(slow, first)
+	if got := slow.droppedUplink.Load(); got != 1 {
+		t.Fatalf("dropped %d frames, want 1", got)
+	}
+	write(first[1:])
+	check(slow, first)
+	check(fast, first)
+}
+
+func TestSession_UplinkBoundaries(t *testing.T) {
+	dev, conn := net.Pipe()
+	defer dev.Close()
+	defer conn.Close()
+	s := newSession(conn, newOptions([]Option{WithMaxFrameBufferSize(4)}), []resolvedTerminal{{mode: Leader}})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go s.readLoop(ctx, cancel)
+	// 前导噪声、超限半帧、两个连续完整帧、断连时残留的半帧。
+	for _, chunk := range [][]byte{{1, 0x7e, 1, 2, 3}, {4, 0x7e, 0x7e, 1, 2, 0x7e, 0x7e, 3, 0x7e, 0x7e, 4}} {
+		if _, err := dev.Write(chunk); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = dev.Close()
+	waitSignal(t, ctx.Done(), "reader exit")
+	queue := s.backends[0].writeQueue
+	if len(queue) != 2 {
+		t.Fatalf("queued %d frames, want 2", len(queue))
+	}
+	for _, want := range [][]byte{{0x7e, 1, 2, 0x7e}, {0x7e, 3, 0x7e}} {
+		if got := <-queue; !bytes.Equal(got, want) {
+			t.Fatalf("got %x, want %x", got, want)
+		}
+	}
+}
+
 func TestSession_SlowBackendIsolationAndFirstPacketBuffered(t *testing.T) {
 	devCli, devSrv := net.Pipe()
 	defer func() { _ = devCli.Close(); _ = devSrv.Close() }()

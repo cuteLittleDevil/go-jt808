@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +11,8 @@ import (
 	"os"
 	"sync"
 	"time"
+
+	"github.com/cuteLittleDevil/go-jt808/protocol/jt808"
 )
 
 const (
@@ -69,6 +72,9 @@ func (s *session) run(parentCtx context.Context) {
 
 func (s *session) readLoop(ctx context.Context, cancel context.CancelFunc) {
 	readBuf := make([]byte, readBufSize)
+	var frame []byte
+	var dropping bool
+	limit := s.opts.MaxFrameBufferSize
 	defer cancel()
 
 	for {
@@ -76,11 +82,27 @@ func (s *session) readLoop(ctx context.Context, cancel context.CancelFunc) {
 			_ = s.conn.SetReadDeadline(time.Now().Add(s.opts.IdleTimeout))
 		}
 		n, err := s.conn.Read(readBuf)
-		if n > 0 {
-			payload := make([]byte, n)
-			copy(payload, readBuf[:n])
-			for _, b := range s.backends {
-				b.enqueueUplink(payload)
+		for _, ch := range readBuf[:n] {
+			if dropping {
+				// 超限后仍需消费配对的尾标识，避免把它当作下一帧的开头。
+				dropping = ch != jt808.FrameSign
+				continue
+			}
+			if len(frame) == 0 && ch != jt808.FrameSign {
+				continue
+			}
+			frame = append(frame, ch)
+			if len(frame) >= minFrameBytes && ch == jt808.FrameSign {
+				// 各后端共享只读副本，队满只丢当前后端的这一整帧。
+				payload := bytes.Clone(frame)
+				for _, b := range s.backends {
+					b.enqueueUplink(payload)
+				}
+				frame = frame[:0]
+			} else if limit > 0 && len(frame) >= limit {
+				slog.Warn("terminal uplink frame overflow", slog.String("remoteAddr", s.remoteAddr), slog.Int("limit", limit))
+				frame = frame[:0]
+				dropping = true
 			}
 		}
 		if err != nil {

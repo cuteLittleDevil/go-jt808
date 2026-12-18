@@ -16,7 +16,7 @@ const (
 	defaultDialTimeout  = 10 * time.Second
 	defaultWriteTimeout = 10 * time.Second
 	defaultIdleTimeout  = 0
-	// defaultMaxFrameBufferSize 下行未闭合帧的默认上限。重连后的上行校验达到该值时丢掉未通过的字节.
+	// defaultMaxFrameBufferSize 上下行未闭合帧的默认上限.
 	defaultMaxFrameBufferSize = readBufSize * 2
 )
 
@@ -26,7 +26,7 @@ const (
 //	                   • WithIdleTimeout              • WithDialTimeout
 //	                   • WithWriteTimeout             • WithWriteTimeout
 //	                                                  • WithTimeoutRetry
-//	                                                  • WithMaxFrameBufferSize（下行粘包；重连后上行校验的未完成帧）
+//	                                                  • WithMaxFrameBufferSize（上下行未闭合帧）
 type Options struct {
 	Addr               string
 	TimeoutRetry       time.Duration
@@ -135,7 +135,7 @@ func WithIdleTimeout(idleTimeout time.Duration) Option {
 
 // WithMaxFrameBufferSize 未闭合帧的字节上限，默认2048*2(<=0表示不限制；生产环境不建议设为<=0，避免后端异常流导致下行缓冲无限增长).
 // 下行：后端数据达到该值仍未组成完整帧时，断开该后端并按 TimeoutRetry 重连.
-// 上行：重连后校验到第一帧通过为止，达到该值则丢掉还没通过的字节，不断开连接.
+// 上行：终端未闭合帧达到上限时丢弃至配对的尾标识。后端重连后首帧校验缓冲达到上限则清空，不断开连接.
 func WithMaxFrameBufferSize(size int) Option {
 	return Option{F: func(o *Options) {
 		o.MaxFrameBufferSize = size
