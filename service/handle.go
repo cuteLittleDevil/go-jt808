@@ -10,6 +10,7 @@ import (
 
 type (
 	// Handler 单个指令的处理器接口。
+	// 包括 HasReply、ReplyBody 在内的回调均不得同步等待当前连接的主动下发结果，详见 Eventer。
 	//
 	// 并发约定：
 	//   同一连接上的 Handler 实例会被 reader 协程（OnReadExecutionEvent）和
@@ -29,6 +30,7 @@ type (
 	}
 
 	// TerminalEventer 单连接维度的终端事件处理器接口。
+	// 上线、下线和未支持指令回调同样遵守 Eventer 的下发约束。
 	//
 	// 并发约定：
 	//   同一连接上的 TerminalEventer 实例会被 reader 协程和 write 协程并发调用
@@ -41,9 +43,13 @@ type (
 		Eventer
 	}
 
+	// Eventer 的回调同步运行在连接的读或写协程中。
+	// 禁止在回调中调用 SendActiveMessage 向当前连接同步下发，也不要启动其他协程后等待其下发结果。
+	// 阻塞读协程会妨碍接收应答，阻塞写协程会使已入队的指令无法发送，导致死锁。
+	// 需要触发下发时，将必要数据非阻塞地交给独立业务协程后立即返回。
 	Eventer interface {
 		// OnReadExecutionEvent 读事件触发时机：
-		//   1. 终端主动上传报文并完成Parse后，如0x0200位置信息
+		//   1. 读协程收到终端上行报文后，如 0x0200 位置信息，业务按需调用 Parse
 		//   2. 平台主动下发指令给终端后.如0x9101实时视频
 		//
 		// 注意：

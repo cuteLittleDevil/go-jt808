@@ -175,6 +175,34 @@ sequenceDiagram
 
 ---
 
+### 回调使用约束
+
+**禁止在连接的读写回调中同步调用 `SendActiveMessage` 向当前连接下发指令。** 即使另起协程下发，回调也不能通过 Channel 或 `WaitGroup` 等待下发完成。
+
+| 执行协程 | 常见回调 | 同步等待的后果 |
+| --- | --- | --- |
+| `reader` | `OnJoinEvent`、上行 `OnReadExecutionEvent` | 读协程无法继续读取终端应答，请求可能超时 |
+| `write` | `OnWriteExecutionEvent`、主动下发时的 `OnReadExecutionEvent`、`HasReply`、`ReplyBody`、自定义应答匹配函数 | 新指令成功入队后，唯一能取出它的写协程正在等待结果，形成死锁 |
+
+默认 3 秒的应答定时器在指令发送成功后才创建。卡在队列中的指令尚未开始计时，调整 `OverTimeDuration` 无法解除死锁。
+
+**连续下发**时，让回调直接返回，由原业务协程按顺序执行。以下示例假设两条指令属于同一终端，第二条只要求第一条收到应答。若还要求终端执行成功，应先检查应答中的业务结果。
+
+```go
+// 在独立业务协程中执行，不在连接回调中调用。
+func sendInOrder(server *service.GoJT808, first, second *service.ActiveMessage) *service.Message {
+    reply := server.SendActiveMessage(first)
+    if reply.ExtensionFields.Err != nil {
+        return reply
+    }
+    return server.SendActiveMessage(second)
+}
+```
+
+**由上行事件触发下发**时，回调只提取终端 Key 和必要字段，以非阻塞方式提交给业务队列后返回。队列满时按业务策略处理，避免阻塞回调。需要异步使用原始报文时，在回调返回前深拷贝所需字节。
+
+---
+
 ## 设计取舍与边界约定
 
 为保持核心链路简洁与高并发长连接下的低内存占用，以下边界场景为有意取舍，调用方按约定使用即可：

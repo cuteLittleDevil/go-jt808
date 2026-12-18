@@ -88,6 +88,8 @@ func (l *myLocation) OnWriteExecutionEvent(_ service.Message) {}
 
 ### 平台主动下发消息（带应答）
 
+`SendActiveMessage` 会阻塞调用方。请在独立业务协程中调用，禁止在连接回调中同步下发给当前终端，否则可能死锁或超时。详见[回调使用约束](./service/README.md#回调使用约束)。
+
 ```go
 msg := service.NewActiveMessage(phone, consts.P8201QueryLocation, nil, 3*time.Second)
 reply := goJt808.SendActiveMessage(msg)
