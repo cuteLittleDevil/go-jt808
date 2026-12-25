@@ -136,6 +136,31 @@ func TestAdapterServer_stopUnblocksBlockedRead(t *testing.T) {
 	}
 }
 
+func TestManage_QueuedCallOrder(t *testing.T) {
+	var ackCount, byeCount atomic.Int32
+	m := NewManage(nil, func() command.ToGB28181er {
+		return &manageStubConverter{ackCount: &ackCount, byeCount: &byeCount}
+	})
+	defer m.Stop()
+
+	// 先积压事件再启动消费，模拟管理协程忙于前一个点播回调。
+	calls := []string{"a", "b", "c", "d", "e", "f", "g", "h"}
+	for _, id := range calls {
+		m.SubmitInvite(&command.InviteInfo{CallId: id})
+		m.SubmitAck(id)
+		m.SubmitBye(id)
+	}
+	go m.Run()
+
+	deadline := time.Now().Add(time.Second)
+	for int(byeCount.Load()) < len(calls) && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if int(ackCount.Load()) != len(calls) || int(byeCount.Load()) != len(calls) {
+		t.Fatalf("queued calls: ack=%d bye=%d, want %d each", ackCount.Load(), byeCount.Load(), len(calls))
+	}
+}
+
 func TestManage_Lifecycle(t *testing.T) {
 	var ackCount, byeCount atomic.Int32
 	m := NewManage(func(info *command.InviteInfo) *command.InviteInfo {
@@ -167,7 +192,6 @@ func TestManage_Lifecycle(t *testing.T) {
 
 	// 2. 正常 Invite -> Ack -> 同 CallId 覆盖 -> Bye（按 SIP 顺序等待处理完成）
 	m.SubmitInvite(&command.InviteInfo{CallId: "call-1"})
-	time.Sleep(10 * time.Millisecond)
 	m.SubmitAck("call-1")
 	waitFor(func() bool { return ackCount.Load() == 1 }, "first ack not processed")
 
@@ -333,7 +357,6 @@ func TestManage_PendingInviteTTLAndDuplicateAck(t *testing.T) {
 
 	// 1. 同一 CallId 重复 ACK 不重复触发 OnAck
 	m.SubmitInvite(&command.InviteInfo{CallId: "dup-ack"})
-	time.Sleep(5 * time.Millisecond)
 	m.SubmitAck("dup-ack")
 	m.SubmitAck("dup-ack")
 	time.Sleep(15 * time.Millisecond)

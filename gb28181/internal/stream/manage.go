@@ -9,17 +9,30 @@ import (
 
 const defaultInviteTTL = 60 * time.Second
 
+type eventType uint8
+
+const (
+	eventInvite eventType = iota
+	eventAck
+	eventBye
+)
+
+type streamEvent struct {
+	kind   eventType
+	callID string
+	info   *command.InviteInfo
+}
+
 type pendingInvite struct {
 	info      *command.InviteInfo
 	createdAt time.Time
 }
 
 type Manage struct {
-	stopOnce      sync.Once
-	stopChan      chan struct{}
-	inviteChan    chan *command.InviteInfo
-	ackChan       chan string
-	byeChan       chan string
+	stopOnce sync.Once
+	stopChan chan struct{}
+	// 同一队列保证回调阻塞期间积压的 INVITE、ACK、BYE 按入队顺序处理。
+	events        chan streamEvent
 	inviteTTL     time.Duration
 	OnInviteEvent func(*command.InviteInfo) *command.InviteInfo
 	ConvertFunc   func() command.ToGB28181er
@@ -32,9 +45,7 @@ func NewManage(onInviteEvent func(*command.InviteInfo) *command.InviteInfo,
 		ConvertFunc:   convertFunc,
 		inviteTTL:     defaultInviteTTL,
 		stopChan:      make(chan struct{}),
-		inviteChan:    make(chan *command.InviteInfo, 10),
-		ackChan:       make(chan string, 10),
-		byeChan:       make(chan string, 10),
+		events:        make(chan streamEvent, 30),
 	}
 }
 
@@ -65,44 +76,52 @@ func (s *Manage) Run() {
 			return
 		case now := <-ticker.C:
 			evictExpiredInvites(record, now, ttl)
-		case v := <-s.inviteChan:
-			if old, ok := servers[v.CallId]; ok {
-				old.stop(fmt.Sprintf("之前的流还存在 callID[%s]", v.CallId))
-				delete(servers, v.CallId)
-			}
-			record[v.CallId] = pendingInvite{
-				info:      v,
-				createdAt: time.Now(),
-			}
-		case callID := <-s.ackChan:
-			if item, ok := record[callID]; ok {
-				delete(record, callID)
-				inviteInfo := item.info
-				// 触发回调 让设备把ps流传到gb28181服务端
-				if s.OnInviteEvent != nil {
-					inviteInfo = s.OnInviteEvent(inviteInfo)
+		case event := <-s.events:
+			callID := event.callID
+			switch event.kind {
+			case eventInvite:
+				if old, ok := servers[callID]; ok {
+					old.stop(fmt.Sprintf("之前的流还存在 callID[%s]", callID))
+					delete(servers, callID)
 				}
-				if inviteInfo == nil {
+				record[callID] = pendingInvite{
+					info:      event.info,
+					createdAt: time.Now(),
+				}
+			case eventAck:
+				item, ok := record[callID]
+				if !ok {
 					continue
 				}
-				// 监听端口A 有数据时 建立TCP连接 连接到端口B（收流端口)
-				// 把端口A收到的数据(默认jt1078) 转ps流数据上传
-				toGB := s.ConvertFunc()
-				toGB.OnAck(inviteInfo)
-				server := newAdapterServer(inviteInfo, toGB)
-				if inviteInfo.Adapter.Enable {
-					go server.run()
+				delete(record, callID)
+				if server := s.startStream(item.info); server != nil {
+					servers[callID] = server
 				}
-				servers[callID] = server
+			case eventBye:
+				delete(record, callID)
+				if v, ok := servers[callID]; ok {
+					v.stop("收到bye")
+				}
+				delete(servers, callID)
 			}
-		case callID := <-s.byeChan:
-			delete(record, callID)
-			if v, ok := servers[callID]; ok {
-				v.stop("收到bye")
-			}
-			delete(servers, callID)
 		}
 	}
+}
+
+func (s *Manage) startStream(info *command.InviteInfo) *adapterServer {
+	if s.OnInviteEvent != nil {
+		info = s.OnInviteEvent(info)
+		if info == nil {
+			return nil
+		}
+	}
+	toGB := s.ConvertFunc()
+	toGB.OnAck(info)
+	server := newAdapterServer(info, toGB)
+	if info.Adapter.Enable {
+		go server.run()
+	}
+	return server
 }
 
 func evictExpiredInvites(record map[string]pendingInvite, now time.Time, ttl time.Duration) {
@@ -119,23 +138,21 @@ func (s *Manage) Stop() {
 	})
 }
 
-func (s *Manage) SubmitInvite(inviteInfo *command.InviteInfo) {
+func (s *Manage) submit(event streamEvent) {
 	select {
 	case <-s.stopChan:
-	case s.inviteChan <- inviteInfo:
+	case s.events <- event:
 	}
+}
+
+func (s *Manage) SubmitInvite(inviteInfo *command.InviteInfo) {
+	s.submit(streamEvent{kind: eventInvite, callID: inviteInfo.CallId, info: inviteInfo})
 }
 
 func (s *Manage) SubmitAck(callID string) {
-	select {
-	case <-s.stopChan:
-	case s.ackChan <- callID:
-	}
+	s.submit(streamEvent{kind: eventAck, callID: callID})
 }
 
 func (s *Manage) SubmitBye(callID string) {
-	select {
-	case <-s.stopChan:
-	case s.byeChan <- callID:
-	}
+	s.submit(streamEvent{kind: eventBye, callID: callID})
 }
